@@ -8,16 +8,6 @@ from pathlib import Path
 from .audio import find_device
 
 
-def write_linear16_wav(path: Path, audio: bytes, samplerate: int = 24000) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(path), "wb") as handle:
-        handle.setnchannels(1)
-        handle.setsampwidth(2)
-        handle.setframerate(samplerate)
-        handle.writeframes(audio)
-    return path
-
-
 def play_linear16(audio: bytes, device_name: str = "", samplerate: int = 24000, cancel_event=None, volume: int = 100) -> None:
     import numpy as np
     import sounddevice as sd

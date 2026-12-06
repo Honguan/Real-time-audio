@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from realtime_audio_translator.config import DEFAULT_CONFIG, _has_reparse_point, clear_cache, clear_logs, ensure_app_dirs, ensure_glossary_file, load_config, log_files_to_clear, save_audio_devices, save_config
 from realtime_audio_translator.diagnostics import DiagnosticIssue, collect_diagnostics
 from realtime_audio_translator.engine import RealtimeEngine, audio_devices_overlap, direction_label, drain_queue, overlay_text_from_config, safe_target_language
-from realtime_audio_translator.gui import LANGUAGE_CHOICES, PERFORMANCE_CHOICES, PROVIDER_CHOICES, TARGET_LANGUAGE_CHOICES, TTS_PROVIDER_CHOICES, TranslatorApp, _geometry_offset, clamp_window_position, conversation_log_notice, diagnostic_action_label, diagnostic_actions, first_diagnostic_action, first_run_setup_action, first_run_wizard_needed, format_overlay_line, language_lock_value, language_value, latency_seconds_value, main_status_summary, mode_notice, overlay_clipboard_text, overlay_font_size_value, overlay_hold_seconds_value, overlay_opacity_value, overlay_visibility_action, performance_segment_seconds, responsive_button_columns, setup_guide_actions, setup_guide_message, status_message_is_error, subtitle_updates_allowed, swap_language_values, troubleshooting_action, visible_button_texts, visible_setting_keys
+from realtime_audio_translator.gui import LANGUAGE_CHOICES, PERFORMANCE_CHOICES, PROVIDER_CHOICES, TARGET_LANGUAGE_CHOICES, TTS_PROVIDER_CHOICES, TranslatorApp, _geometry_offset, clamp_window_position, conversation_log_notice, diagnostic_action_label, diagnostic_actions, first_run_setup_action, first_run_wizard_needed, language_lock_value, language_value, latency_seconds_value, main_status_summary, mode_notice, overlay_clipboard_text, overlay_font_size_value, overlay_hold_seconds_value, overlay_opacity_value, overlay_visibility_action, performance_segment_seconds, responsive_button_columns, setup_guide_actions, setup_guide_message, status_message_is_error, subtitle_updates_allowed, swap_language_values, troubleshooting_action, visible_button_texts, visible_setting_keys
 
 
 class GuiLogicTests(unittest.TestCase):
@@ -702,16 +702,16 @@ class GuiLogicTests(unittest.TestCase):
         self.assertEqual(first_run_setup_action(info_only, False), "guide")
         self.assertEqual(first_run_setup_action(info_only, True), "")
 
-    def test_first_diagnostic_action_prefers_runtime_then_model_then_audio(self):
+    def test_diagnostic_actions_prefer_runtime_then_model_then_audio(self):
         issues = [
             DiagnosticIssue("microphone_device_missing", "warning", "找不到麥克風", "", "", "audio_settings"),
             DiagnosticIssue("model_missing", "error", "找不到模型", "", "", "download_model"),
             DiagnosticIssue("runtime_missing", "error", "找不到 runtime", "", "", "open_runtime"),
         ]
 
-        self.assertEqual(first_diagnostic_action(issues), "open_runtime")
-        self.assertEqual(first_diagnostic_action(issues[:2]), "download_model")
-        self.assertEqual(first_diagnostic_action([]), "")
+        self.assertEqual(diagnostic_actions(issues)[0], "open_runtime")
+        self.assertEqual(diagnostic_actions(issues[:2])[0], "download_model")
+        self.assertEqual(diagnostic_actions([]), [])
 
     def test_diagnostic_actions_keep_priority_and_skip_duplicates(self):
         issues = [
@@ -1112,10 +1112,6 @@ class GuiLogicTests(unittest.TestCase):
         self.assertIn("simpledialog.askstring", gui_source)
         self.assertIn("是否將這個修正加入術語表？", gui_source)
         self.assertIn("add_glossary_term", gui_source)
-
-    def test_format_overlay_line_can_show_language(self):
-        self.assertEqual(format_overlay_line("hello", "en", True), "en: hello")
-        self.assertEqual(format_overlay_line("hello", "en", False), "hello")
 
     def test_overlay_clipboard_text_joins_visible_lines(self):
         self.assertEqual(overlay_clipboard_text("speaker", "mine"), "speaker\nmine")

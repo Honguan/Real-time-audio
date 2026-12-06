@@ -19,7 +19,7 @@ class SmokeTests(unittest.TestCase):
         self.assertTrue(hasattr(audio, "list_audio_devices"))
         self.assertTrue(hasattr(engine, "RealtimeEngine"))
         self.assertTrue(hasattr(gui, "TranslatorApp"))
-        self.assertTrue(hasattr(paths, "resource_path"))
+        self.assertTrue(hasattr(paths, "resource_root"))
         self.assertTrue(hasattr(runtime, "runtime_status"))
         self.assertTrue(hasattr(tts, "play_linear16"))
 

@@ -429,22 +429,6 @@ class TextToSpeech:
         response.raise_for_status()
         return base64.b64decode(response.json()["audioContent"])
 
-    def synthesize_openai_mp3(self, text: str) -> bytes:
-        api_key = os.environ.get("OPENAI_API_KEY", "")
-        if not api_key:
-            raise RuntimeError("未設定 OPENAI_API_KEY，請先設定環境變數或改用本機 TTS")
-        response = self.http.post(
-            OPENAI_SPEECH_URL,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "model": self.config["openai_tts_model"],
-                "voice": self.config["openai_tts_voice"],
-                "input": text,
-            },
-        )
-        response.raise_for_status()
-        return response.content
-
     def synthesize_openai_linear16(self, text: str) -> bytes:
         api_key = os.environ.get("OPENAI_API_KEY", "")
         if not api_key:

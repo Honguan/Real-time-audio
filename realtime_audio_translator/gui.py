@@ -196,11 +196,6 @@ def first_run_setup_action(issues, setup_guide_shown: bool) -> str:
     return "" if setup_guide_shown else "guide"
 
 
-def first_diagnostic_action(issues) -> str:
-    actions = diagnostic_actions(issues)
-    return actions[0] if actions else ""
-
-
 def diagnostic_actions(issues) -> list[str]:
     actions = ("open_runtime", "download_model", "download_translation_models", "audio_settings", "optimize_settings", "language_settings", "local_translation", "api_settings", "open_logs")
     ordered: list[str] = []
@@ -230,10 +225,6 @@ def latency_seconds_value(value) -> float | None:
 
 def status_message_is_error(message: str) -> bool:
     return any(marker in message.casefold() for marker in ("找不到", "失敗", "沒有可用音訊裝置", "not found", "failed", "no audio device"))
-
-
-def format_overlay_line(text: str, language: str, show_language: bool) -> str:
-    return f"{language}: {text}" if show_language and text else text
 
 
 def overlay_clipboard_text(speaker: str, mine: str) -> str:
