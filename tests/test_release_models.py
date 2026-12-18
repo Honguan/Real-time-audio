@@ -276,7 +276,7 @@ class ReleaseModelsTests(unittest.TestCase):
         self.assertIn("workflow_dispatch", workflow)
         self.assertIn("ref: ${{ inputs.version || github.ref }}", workflow)
         self.assertIn("fetch-depth: 0", workflow)
-        self.assertIn("python-version: \"3.13.18\"", workflow)
+        self.assertIn("python-version: \"3.13.17\"", workflow)
         self.assertIn("python scripts/verify_release_version.py --version $env:RELEASE_VERSION --github-sha $env:SOURCE_SHA", workflow)
         self.assertIn("--require-hashes -r requirements-release.txt", workflow)
         self.assertIn("--no-deps --no-build-isolation .", workflow)
@@ -322,7 +322,7 @@ class ReleaseModelsTests(unittest.TestCase):
         requirements = Path(lock["python"]["requirements"])
         workflows = "\n".join(path.read_text(encoding="utf-8") for path in Path(".github/workflows").glob("*.yml"))
 
-        self.assertEqual(lock["python"]["version"], "3.13.18")
+        self.assertEqual(lock["python"]["version"], "3.13.17")
         self.assertEqual(lock["python"]["index_url"], "https://pypi.org/simple")
         requirements_bytes = requirements.read_bytes().replace(b"\r\n", b"\n")
         self.assertEqual(hashlib.sha256(requirements_bytes).hexdigest(), lock["python"]["requirements_sha256"])

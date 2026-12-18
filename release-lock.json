@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "python": {
-    "version": "3.13.18",
+    "version": "3.13.17",
     "index_url": "https://pypi.org/simple",
     "requirements": "requirements-release.txt",
     "requirements_sha256": "ee80d6e13f4a30f48bd94b291efcec87fef3de5af39e6c8e428c5389228e593f"
