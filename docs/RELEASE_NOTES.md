@@ -1,5 +1,11 @@
 # Realtime Audio Translator 發布說明
 
+## v0.1.37
+
+- 安裝檔與 ZIP 改用 Python 3.13 建置（原為已停止維護的 3.10）。
+- 發布流程的 GitHub Actions 升級到 Node.js 24 版本。
+- 移除沒有使用的內部函式；功能與設定沒有變動。
+
 ## v0.1.36
 
 - 支援 Python 3.14 與 3.15（相容 UTF-8 模式與 Tcl/Tk 9）。
