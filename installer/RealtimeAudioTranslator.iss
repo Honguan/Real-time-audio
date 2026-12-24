@@ -46,12 +46,15 @@ Name: "custom"; Description: "自訂安裝"; Flags: iscustom
 
 [Components]
 Name: "runtime"; Description: "從 Faster-Whisper-XXL 上游下載語音辨識 runtime"; Types: recommended
-Name: "runtime\core"; Description: "CPU / CUDA 共用 runtime 核心（約 1.4 GB）"; Types: recommended
+Name: "runtime\core"; Description: "runtime 核心（約 1.4 GB）"; Types: recommended
 Name: "runtime\cuda"; Description: "NVIDIA CUDA 12 DLL（約 0.85 GB）"; Types: recommended; Check: IsCudaAvailable
 
 [Tasks]
 Name: "desktopicon"; Description: "建立桌面捷徑"; Flags: unchecked
 Name: "vbcableguide"; Description: "安裝後開啟 VB-CABLE 官方下載說明（不會自動安裝驅動程式）"; Flags: unchecked; Check: VBCableMissing
+
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -138,7 +141,7 @@ begin
     if CudaAvailable then
       WizardSelectComponents('runtime,runtime\core,runtime\cuda')
     else
-      WizardSelectComponents('runtime,runtime\core');
+      WizardSelectComponents('!runtime,!runtime\core');
   end;
   if VbCableDetected then
     VbStatus := '已偵測'
@@ -148,7 +151,7 @@ begin
     '最大 VRAM：約 ' + HardwareValue('vram_gb') + ' GB' + #13#10 +
     '建議 runtime：' + Uppercase(HardwareValue('runtime')) + #13#10 +
     'VB-CABLE：' + VbStatus + #13#10#13#10 +
-    'Runtime 會在您選取組件後直接從上游下載並驗證 SHA-256；CPU 模式不下載 CUDA DLL。' + #13#10 +
+    'Runtime 會在您選取組件後直接從上游下載並驗證 SHA-256；語音辨識已內建，只用 CPU 時不需要 runtime。' + #13#10 +
     '模型因上游未完整明示成品再散布條款，請在 App 內直接向 Argos 下載。';
   HardwarePage := CreateOutputMsgPage(wpWelcome, '硬體與選用元件',
     '安裝程式不會靜默安裝第三方驅動程式', Summary);

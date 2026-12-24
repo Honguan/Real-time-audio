@@ -75,6 +75,11 @@ jobs:
           $smokeOutput = Join-Path $testRoot "smoke.json"
           $env:REALTIME_AUDIO_HOME = Join-Path $testRoot "app-data"
           New-Item -ItemType Directory -Path $testRoot | Out-Null
+          $models = Join-Path $testRoot "models"
+          python scripts/fetch_smoke_model.py $models
+          if ($LASTEXITCODE -ne 0) {
+            throw "Speech check model download failed."
+          }
           $install = Start-Process -FilePath $installer `
             -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TYPE=app", "/DIR=$installRoot" `
             -WindowStyle Hidden -Wait -PassThru
@@ -82,12 +87,20 @@ jobs:
           if ($install.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $app)) {
             throw "App-only installer test failed: $($install.ExitCode)"
           }
+          $stale = Join-Path $installRoot "_internal\stale-upgrade-test.txt"
+          Set-Content -LiteralPath $stale -Value "stale"
+          $upgrade = Start-Process -FilePath $installer `
+            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TYPE=app", "/DIR=$installRoot" `
+            -WindowStyle Hidden -Wait -PassThru
+          if ($upgrade.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $stale)) {
+            throw "Installer upgrade test failed: $($upgrade.ExitCode)"
+          }
           $smoke = Start-Process -FilePath $app `
-            -ArgumentList "--smoke-test", "--smoke-output", $smokeOutput `
+            -ArgumentList "--smoke-test", "--smoke-output", $smokeOutput, "--smoke-model", (Join-Path $models "faster-whisper-tiny") `
             -WorkingDirectory $testRoot -WindowStyle Hidden -Wait -PassThru
           $result = Get-Content -LiteralPath $smokeOutput -Raw | ConvertFrom-Json
-          if ($smoke.ExitCode -ne 0 -or $result.status -ne "ok" -or -not $result.frozen) {
-            throw "Installed application smoke test failed."
+          if ($smoke.ExitCode -ne 0 -or $result.status -ne "ok" -or -not $result.frozen -or $result.checks -notcontains "transcribe") {
+            throw "Installed application smoke test failed: $($result | ConvertTo-Json -Compress)"
           }
 
           $userRoot = Join-Path $env:USERPROFILE ".realtime-audio"

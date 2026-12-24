@@ -1,7 +1,10 @@
 import importlib
 import json
+import math
 import os
 import sys
+import tempfile
+from array import array
 from pathlib import Path
 
 
@@ -22,7 +25,40 @@ SMOKE_IMPORTS = (
 )
 
 
-def run_smoke_test(config_root: Path | None = None, require_frozen: bool = True) -> dict:
+def _check_transcription(model_dir: Path) -> None:
+    """Transcribe one second of generated audio with the resident Whisper model on CPU."""
+    from .archive_install import write_install_manifest
+    from .asr import AudioTranscriber
+    from .audio import AudioSegment
+    from .paths import resource_root
+
+    paths_before = set(sys.path)
+    model_dir = model_dir.resolve()
+    with tempfile.TemporaryDirectory(prefix="realtime-audio-smoke-", ignore_cleanup_errors=True) as tmp:
+        # A verified runtime with an _xxl_data folder, as an installed external runtime has.
+        runtime = Path(tmp)
+        (runtime / "_xxl_data").mkdir()
+        (runtime / "_xxl_data" / "marker").write_bytes(b"smoke")
+        write_install_manifest(runtime)
+        try:
+            transcriber = AudioTranscriber(runtime, str(model_dir), model_dir.parent, device="cpu", compute_type="int8", config={"runtime_path": str(runtime)})
+        except RuntimeError as exc:
+            raise RuntimeError(f"resident Whisper model is unavailable: {exc.__cause__ or exc}") from exc
+        if transcriber.model is None:
+            raise RuntimeError("resident Whisper model is unavailable")
+        tone = array("h", (int(8000 * math.sin(2 * math.pi * 440 * index / 16000)) for index in range(16000)))
+        transcriber.transcribe(AudioSegment(tone.tobytes(), 16000), "en")
+    # A packaged app must keep every entry inside the bundle; from source, only new entries are checked.
+    bundle = resource_root().resolve()
+    outside = [
+        entry for entry in sys.path
+        if (getattr(sys, "frozen", False) or entry not in paths_before) and not Path(entry).resolve().is_relative_to(bundle)
+    ]
+    if outside:
+        raise RuntimeError(f"sys.path entries outside the bundle: {outside}")
+
+
+def run_smoke_test(config_root: Path | None = None, require_frozen: bool = True, model_dir: Path | None = None) -> dict:
     result = {
         "schema_version": 1,
         "status": "error",
@@ -44,6 +80,10 @@ def run_smoke_test(config_root: Path | None = None, require_frozen: bool = True)
             from faster_whisper.vad import get_vad_model
             get_vad_model()
             result["checks"].append("speech")
+
+        if model_dir is not None:
+            _check_transcription(model_dir)
+            result["checks"].append("transcribe")
 
         import sounddevice
         if not getattr(sounddevice, "_lib", None):

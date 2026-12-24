@@ -2,6 +2,7 @@ import argparse
 import importlib.metadata
 import json
 import re
+import sys
 from pathlib import Path
 
 
@@ -36,7 +37,7 @@ def license_files(name: str, version: str, verify_installed: bool = False) -> li
     texts = []
     for file in distribution.files or ():
         filename = Path(str(file)).name.lower()
-        if not filename.startswith(("license", "copying", "notice")):
+        if not filename.startswith(("license", "licence", "copying", "notice", "thirdparty", "third_party", "third-party")):
             continue
         try:
             text = distribution.locate_file(file).read_text(encoding="utf-8", errors="replace").strip()
@@ -76,6 +77,7 @@ def generate(output_dir: Path, version: str = "dev", verify_installed: bool = Fa
         components.append({
             "bom-ref": ref,
             "type": "library",
+            "scope": "required" if package.get("bundled", True) else "excluded",
             "name": package["name"],
             "version": package["version"],
             "purl": ref,
@@ -117,6 +119,7 @@ def generate(output_dir: Path, version: str = "dev", verify_installed: bool = Fa
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "SBOM.cdx.json").write_text(json.dumps(sbom, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     notices = ["Third-party package licenses", "============================", ""]
+    attributions = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8").lower()
     for package in lock["python_packages"]:
         notices.extend((
             f"{package['name']} {package['version']}",
@@ -124,7 +127,15 @@ def generate(output_dir: Path, version: str = "dev", verify_installed: bool = Fa
             f"Source: {package['source']}",
         ))
         texts = license_files(package["name"], package["version"], verify_installed)
-        notices.extend(texts or ("License text was not present in the installed distribution; see the source above.",))
+        if not package.get("bundled", True):
+            texts = ["Not included in the application; license text omitted."]
+        elif not texts:
+            if verify_installed:
+                if package["name"].lower() not in attributions:
+                    raise RuntimeError(f"no license file and no THIRD_PARTY_NOTICES.md entry: {package['name']}")
+                print(f"no license file, covered by THIRD_PARTY_NOTICES.md: {package['name']}", file=sys.stderr)
+            texts = ["License text was not present in the installed distribution; see THIRD_PARTY_NOTICES.md and the source above."]
+        notices.extend(texts)
         notices.extend(("", "-" * 72, ""))
     (output_dir / "THIRD_PARTY_LICENSES.txt").write_text("\n".join(notices), encoding="utf-8")
 

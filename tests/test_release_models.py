@@ -5,11 +5,11 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import requests
 from realtime_audio_translator.models import MODEL_INVALID, MODEL_MARKER, ModelDownloadCancelled, cuda_hardware_from_check_output, download_model, list_models, model_available, model_install_message, model_status, models_dir, recommend_model, verify_model_integrity
 from tests.helpers import write_model
-from scripts.generate_sbom import generate
+from scripts.generate_sbom import generate, license_files
 from scripts.verify_release_version import validate_release
 
 
@@ -230,8 +230,8 @@ class ReleaseModelsTests(unittest.TestCase):
         gui_source = (Path(__file__).parents[1] / "realtime_audio_translator" / "gui.py").read_text(encoding="utf-8")
 
         self.assertIn('self.runtime_service.check(target, config.get("device", "auto"), config.get("compute_type", "auto"), verify_hashes=True)', gui_source)
-        self.assertIn('if not status["ready"]:', gui_source)
-        self.assertIn('append_app_log(APP_DIR, "runtime_missing", missing=status["missing"])', gui_source)
+        self.assertIn('if runtime_blocks_start(status, resident_available):', gui_source)
+        self.assertIn('append_app_log(APP_DIR, "runtime_corrupt" if status["corrupt"] else "runtime_missing", missing=status["missing"])', gui_source)
         self.assertIn('install_message = self._t("runtime 尚未就緒；請開啟 runtime 資料夾或匯入 runtime") if self.config.get("app_language") == "en" else runtime_install_message(runtime_dir(self.config), self.config.get("device", "auto"))', gui_source)
         self.assertIn('self._show_text_dialog(self._t("runtime 不可用"), error + "\\n\\n" + install_message, [', gui_source)
         self.assertIn('self._set_last_error(error)', gui_source)
@@ -348,6 +348,23 @@ class ReleaseModelsTests(unittest.TestCase):
             {component["name"] for component in sbom["components"] if component["type"] == "machine-learning-model"},
             set(),
         )
+
+    def test_sbom_marks_excluded_packages_and_collects_third_party_notices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            generate(Path(tmp))
+            sbom = json.loads((Path(tmp) / "SBOM.cdx.json").read_text(encoding="utf-8"))
+            licenses = (Path(tmp) / "THIRD_PARTY_LICENSES.txt").read_text(encoding="utf-8")
+
+        scopes = {component["name"]: component.get("scope") for component in sbom["components"]}
+        self.assertEqual((scopes["av"], scopes["hf-xet"], scopes["numpy"]), ("excluded", "excluded", "required"))
+        self.assertIn("Not included in the application", licenses.split("\nav ", 1)[1].split("-" * 72)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            notices = Path(tmp) / "ThirdPartyNotices.txt"
+            notices.write_text("bundled notice", encoding="utf-8")
+            distribution = Mock(version="1", files=[Path("ThirdPartyNotices.txt")])
+            distribution.locate_file.return_value = notices
+            with patch("importlib.metadata.distribution", return_value=distribution):
+                self.assertEqual(license_files("onnxruntime", "1"), ["bundled notice"])
 
     def test_ci_workflow_gates_push_and_pull_requests_with_shared_tests(self):
         ci_path = Path(".github/workflows/ci.yml")
