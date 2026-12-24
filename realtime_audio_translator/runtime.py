@@ -38,6 +38,13 @@ def _cuda_probe(root: Path) -> tuple[bool, str]:
     return ready, output or f"--checkcuda 結束碼 {result.returncode}"
 
 
+def runtime_blocks_start(status: dict, resident_available: bool) -> bool:
+    """Whether a session cannot start with this runtime_status result and in-app model availability."""
+    if status["ready"]:
+        return False
+    return not resident_available or status["corrupt"] or status["device"] == "cuda"
+
+
 def runtime_status(root: Path = DEFAULT_RUNTIME_DIR, device: str = "auto", compute_type: str = "auto", verify_hashes: bool = False) -> dict:
     cpu_missing = []
     for name in (WHISPER_EXE, "ffmpeg.exe"):
@@ -65,6 +72,7 @@ def runtime_status(root: Path = DEFAULT_RUNTIME_DIR, device: str = "auto", compu
     missing = cuda_missing if selected == "cuda" else cpu_missing
     return {
         "ready": ready,
+        "corrupt": not manifest_valid and root.is_dir() and any(root.iterdir()),
         "device": selected,
         "compute_type": str(compute_type or "auto"),
         "cpu_ready": cpu_ready,

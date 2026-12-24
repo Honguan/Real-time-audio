@@ -2,7 +2,7 @@ SUPPORTED_LANGUAGES = ("zh-TW", "en")
 
 SETUP_GUIDES = {
     "zh-TW": (
-        "1. 按「一鍵診斷」處理 runtime，進階模式也可按「匯入已解壓 runtime」。\n"
+        "1. 只用 CPU 可略過 runtime；有 NVIDIA 顯示卡時，按「一鍵診斷」下載 runtime，再到進階模式按「匯入已解壓 runtime」，辨識會更快。\n"
         "2. 按「一鍵診斷」下載模型，或把模型 zip 解壓到 models 資料夾。\n"
         "3. 選擇「喇叭來源」、「麥克風來源」與「TTS 輸出」。\n"
         "4. 本工具「TTS 輸出」選虛擬音訊線輸出，通話軟體麥克風選對應的輸入。\n"
@@ -10,8 +10,8 @@ SETUP_GUIDES = {
         "6. 開始前先跑「測試麥克風」與「測試虛擬麥克風」；進階模式可再測字幕、喇叭與 TTS。"
     ),
     "en": (
-        "1. Run diagnostics to set up the runtime; advanced mode can also import one manually.\n"
-        "2. Run diagnostics to download a model, or extract a model zip into the models folder.\n"
+        "1. Skip the runtime if you only use the CPU. With an NVIDIA GPU, use Run diagnostics to download the runtime, then import it in advanced mode for faster recognition.\n"
+        "2. Use Run diagnostics to download a model, or extract a model zip into the models folder.\n"
         "3. Select the speaker source, microphone source, and TTS output.\n"
         "4. Route TTS to the virtual audio output and select its matching input in the call app.\n"
         "5. Selecting a scenario applies its settings; advanced mode exposes models, runtime paths, and optimization.\n"
@@ -21,6 +21,7 @@ SETUP_GUIDES = {
 
 
 ENGLISH = {
+    "下載的離線翻譯模型不是完整的 ZIP 檔，請稍後再試：{name}": "The downloaded offline translation model is not a complete ZIP file. Try again later: {name}",
     "背景工作尚未完成，已取消關閉；請稍後按停止重試。{reason}": "Background work has not finished. Closing was cancelled; press Stop to retry later. {reason}",
     "需停止後重新開始以套用：{settings}": "Stop and start again to apply: {settings}",
     "模型資料夾": "Models folder",
@@ -333,6 +334,28 @@ ENGLISH = {
     "開啟": "on",
     "關閉": "off",
     "關閉視窗": "Close",
+    "切換 CPU 模式": "Switch to CPU mode",
+    "切換 CPU 與 medium 模型": "Switch to the CPU and the medium model",
+    "切換 medium 模型": "Switch to the medium model",
+    "低 VRAM 使用 medium 模型": "Use the medium model for low VRAM",
+    "遊戲場景使用低延遲模式": "Use low-latency mode for games",
+    "快取結果，未重新評分": "Cached result; not scored again",
+    "{device}（不可用，請重新選擇）": "{device} (unavailable; select again)",
+    "未知裝置（不可用，請重新選擇）": "Unknown device (unavailable; select again)",
+    "改用 CPU": "Use CPU",
+    "NVIDIA 顯示卡加速需要 runtime 內的 CUDA 元件。沒有 NVIDIA 顯示卡時請按「改用 CPU」，不必下載 runtime。": "NVIDIA GPU acceleration needs the CUDA libraries in the runtime. Without an NVIDIA GPU, press Use CPU; no runtime download is needed.",
+    "runtime 未通過完整性驗證，程式不會使用它：{path}": "The runtime failed the integrity check, so the app will not use it: {path}",
+    "請用「匯入已解壓 runtime」重新安裝；只用 CPU 時也可以刪除這個資料夾後再開始。": "Install it again with Import extracted runtime. If you only use the CPU, you can also delete this folder and start again.",
+    "語音辨識已內建，可用 CPU 執行；有 NVIDIA 顯示卡時安裝 runtime 可加速": "Speech recognition is built in and runs on the CPU; with an NVIDIA GPU, install the runtime to speed it up",
+    "找不到離線翻譯模型": "Offline translation model not found",
+    "找不到離線翻譯模型：{source}、{target}": "Offline translation model not found: {source}, {target}",
+    "沒有模型就無法產生譯文。請下載離線翻譯模型（來源語言需為固定語言），或在進階設定填入「本機翻譯 URL」。": "Nothing can be translated without a model. Download the offline translation models (this needs a fixed source language), or enter Local translation URL in advanced settings.",
+    "仍要開始（只有原文）": "Start anyway (original text only)",
+    "語音辨識無法啟動：{error}": "Speech recognition could not start: {error}",
+    "已匯出的字幕會保留。": "Exported subtitles are kept.",
+    "程式已在執行中，請使用已開啟的視窗。": "The app is already running. Use the open window.",
+    "程式無法啟動": "The app could not start",
+    "{error}\n\n若設定檔遭其他程式鎖定，請關閉該程式後重試；若設定檔損毀，請將它與同名的 .bak 檔改名備份，再重新啟動以使用預設值：\n{path}\n\n詳細紀錄：{log}": "{error}\n\nIf another program locks the settings file, close that program and try again. If the settings file is damaged, rename it and its .bak file as backups, then restart to use the defaults:\n{path}\n\nDetailed log: {log}",
     "喇叭": "Speaker",
     "麥克風": "Microphone",
     "離線翻譯模型載入失敗：{error}": "Failed to load the offline translation model: {error}",
@@ -358,6 +381,10 @@ ENGLISH = {
     "{source}擷取已恢復": "{source} capture recovered",
     "{source}擷取失敗 [{code}]：{error}；請停止後重新啟動": "{source} capture failed [{code}]: {error}; stop and restart",
     "{source}：處理落後，已略過 {dropped} 段；佇列 {depth}/{maximum}": "{source}: processing is behind; skipped {dropped} segments; queue {depth}/{maximum}",
+    "{source}：語音播放落後，已略過 {dropped} 句": "{source}: speech playback is behind; skipped {dropped} sentences",
+    "{source}：未安裝 {target} 的 Windows 語音，已略過播放；請在 Windows 設定新增該語言的語音，或改用其他 TTS 服務": "{source}: no Windows voice is installed for {target}; speech skipped. Add a voice for that language in Windows Settings or use another TTS provider",
+    "翻譯語音和喇叭擷取使用同一個輸出；播放期間的喇叭聲音會略過，建議改用不同的輸出裝置": "Translated speech and speaker capture share one output; speaker audio is skipped while it plays. Use a different output device",
+    "辨識以相容模式執行，速度較慢：{reason}": "Speech recognition is in slow compatibility mode: {reason}",
     "介面語言已變更；請重新啟動程式以完整套用": "Interface language changed; restart the app to apply it completely",
     "Google 驗證成功": "Google authentication succeeded",
     "有新版本可下載：{latest}（{url}）": "A new version is available: {latest} ({url})",
@@ -388,44 +415,50 @@ ENGLISH = {
 }
 
 
-DIAGNOSTIC_TITLES = {
-    "runtime_missing": "Speech recognition runtime unavailable",
-    "runtime_capabilities": "Runtime capabilities",
-    "model_missing": "Speech recognition model not found",
-    "model_corrupt": "Speech recognition model is incomplete or corrupt",
-    "feedback_risk": "Audio feedback risk",
-    "virtual_mic_route": "Virtual microphone output may be unconfigured",
-    "virtual_mic_device_missing": "Virtual audio output not found",
-    "virtual_mic_input_missing": "Virtual microphone input not found",
-    "microphone_feedback_risk": "Microphone may recapture translated speech",
-    "speaker_device_missing": "Speaker source not found",
-    "microphone_device_missing": "Microphone not found",
-    "cloud_credentials_missing": "Cloud credentials are missing",
-    "offline_translation_model_missing": "Offline translation model not found",
-    "local_translate_url_missing": "Local translation URL is not configured",
-    "translation_empty": "Translation result was empty",
-    "asr_model_score_available": "Speech recognition model score",
-    "asr_model_score_unavailable": "Speech recognition model score unavailable",
-    "translation_quality_unavailable": "Translation quality signal unavailable",
-    "translation_quality_signal": "Translation provider quality signal",
-    "translation_heuristic_warning": "Translation heuristic notice",
-    "tts_no_sound": "TTS produced no sound",
-    "tts_latency_high": "TTS latency is high",
-    "virtual_mic_no_output": "Virtual microphone produced no sound",
-    "asr_runtime_failed": "Speech recognition runtime failed",
-    "ffmpeg_failed": "FFmpeg capture failed",
-    "microphone_no_sound": "Microphone produced no sound",
-    "speaker_no_sound": "Speaker capture produced no sound",
-    "asr_latency_high": "Speech recognition is slow",
-    "translation_latency_high": "Translation latency is high",
-    "audio_queue_backlog": "Audio queue is falling behind",
-    "subtitle_latency_high": "Subtitle latency is high",
-    "language_model_score_low": "Language model score is low",
-    "language_model_score_unavailable": "Language model score unavailable",
-    "gpu_unavailable": "GPU is unsupported or unavailable",
-    "gpu_low_vram": "GPU memory is insufficient",
-    "auto_tune_recommended": "Automatic optimization is available",
-    "recent_error": "Recent error",
+# Title, detail and fix per diagnostic code; "code.variant" entries serve issues whose values name a variant.
+DIAGNOSTICS_ENGLISH = {
+    "runtime_corrupt": ("Runtime failed the integrity check", "Files in {path} are incomplete, were changed, or were not imported by this app.", "Install it again with Import extracted runtime. If you only use the CPU, you can also delete this folder."),
+    "runtime_optional": ("Acceleration runtime not installed", "Speech recognition is built into the app, so the CPU needs no runtime. An NVIDIA GPU needs the CUDA libraries in the runtime to speed up recognition.", "Skip this without an NVIDIA GPU. With one, download the Faster-Whisper-XXL runtime and the CUDA DLLs, then use Import extracted runtime."),
+    "runtime_missing.cuda": ("No speech recognition runtime for CUDA", "Missing: {missing}{probe}", "Download the Faster-Whisper-XXL Windows runtime and the CUDA DLLs, extract them, then use Import extracted runtime. Without an NVIDIA GPU, set ASR device to cpu or auto."),
+    "runtime_missing.cpu": ("Speech recognition runtime not found", "Missing: {missing}", "Download the Faster-Whisper-XXL Windows runtime, extract it, then use Import extracted runtime."),
+    "runtime_capabilities": ("Runtime capabilities", "CPU: available; CUDA: {cuda}", "Choose the ASR device you need. Use the CPU when CUDA is unavailable."),
+    "model_missing": ("Speech recognition model not found", "Current model: {model}", "Press Download model, or extract a model zip into the models folder."),
+    "model_corrupt": ("Speech recognition model is incomplete or corrupt", "Current model: {model}", "Delete the incomplete model and press Download model, or extract a complete model again."),
+    "feedback_risk": ("Audio feedback risk", "The speaker source and the translated speech output appear to be the same device.", "Send translated speech to a different output, or turn off Play remote translation."),
+    "virtual_mic_route": ("Virtual microphone output may be unconfigured", "TTS output still uses the system default device.", "Select the virtual audio cable output, and select its matching input in the call app."),
+    "virtual_mic_device_missing": ("Virtual audio output not found", "The saved virtual audio device is currently unavailable.", "Reconnect the virtual audio device, or select the output again."),
+    "virtual_mic_input_missing.unset": ("No virtual microphone check input selected", "The receiving end of the virtual audio cable cannot be verified.", "Select the virtual audio input that matches the TTS output."),
+    "virtual_mic_input_missing": ("Virtual microphone input not found", "The saved virtual audio input is currently unavailable.", "Reconnect the virtual audio device, or select the input again."),
+    "microphone_feedback_risk": ("Microphone may recapture translated speech", "The microphone source is the receiving end of the virtual audio cable, so it picks up translated speech again.", "Select your physical microphone as Microphone source. Only the call app should use the virtual audio input."),
+    "speaker_device_missing": ("Speaker source not found", "No available output device is selected.", "Select the speaker that plays your Discord or game audio."),
+    "microphone_device_missing": ("Microphone not found", "No available input device is selected.", "Select your physical microphone."),
+    "cloud_credentials_missing.openai": ("OpenAI API key is not set", "The OpenAI service needs OPENAI_API_KEY.", "Set the OPENAI_API_KEY environment variable, or switch back to the local service."),
+    "cloud_credentials_missing.google": ("Google credentials are not set", "The Google service needs a project ID and a service account JSON file.", "Enter the Google project ID and JSON path, or switch back to the local service."),
+    "offline_translation_model_missing": ("Offline translation model not found", "No usable Argos offline model for the current languages was found in {path}.", "Press Download offline translation models to get both directions, or extract a model zip into the translation folder."),
+    "local_translate_url_missing": ("Local translation URL is not configured", "Without a URL, the app uses the Argos Translate offline models in its folder.", "Download the offline translation models, or start LibreTranslate and enter http://127.0.0.1:5000/translate."),
+    "translation_empty": ("Translation result was empty", "The last translation returned no text.", "Check the translation service and Local translation URL, or use another translation service."),
+    "asr_model_score_available": ("Speech recognition model score", "The latest mean log probability is {score:.2f}. This uncalibrated model score is not an accuracy rate.", "Use the score only for comparison. Judge the model and audio by the actual subtitles."),
+    "asr_model_score_unavailable": ("Speech recognition model score unavailable", "The current speech recognition backend provides no model score.", "Judge recognition quality by the actual subtitles."),
+    "translation_quality_unavailable": ("Translation quality signal unavailable", "The translation provider gave no reliable quality score.", "Judge quality by the actual translation. Use Correct last translation to add a glossary term when needed."),
+    "translation_quality_signal": ("Translation provider quality signal", "The latest provider quality signal is {score:.2f}. It is not a calibrated accuracy rate.", "Judge quality by the actual translation. Use Correct last translation to add a glossary term when needed."),
+    "translation_heuristic_warning": ("Translation heuristic notice", "{notice}", "This notice is not a quality score. Judge quality by the actual translation."),
+    "tts_no_sound": ("TTS produced no sound", "The last translated speech playback failed.", "Check TTS output, VB-CABLE, and the TTS provider settings."),
+    "tts_latency_high": ("TTS latency is high", "Synthesis took about {synthesis:.1f} seconds; playback took about {playback:.1f} seconds.", "Check the TTS provider if synthesis is slow, or the audio output device if playback is slow."),
+    "virtual_mic_no_output": ("Discord received no virtual microphone audio", "The last Test virtual microphone run failed.", "Check that TTS output and the call app microphone use the two matching ends of the virtual audio cable."),
+    "asr_runtime_failed": ("Speech recognition could not start", "{cause}", "Download the model again. For CUDA, check that the runtime and CUDA12 DLLs are complete, or set ASR device to cpu."),
+    "ffmpeg_failed": ("FFmpeg could not run", "The last runtime check could not run ffmpeg.", "Extract the runtime zip again and check that ffmpeg.exe is directly inside the runtime folder."),
+    "microphone_no_sound": ("Microphone produced no sound", "The last Test microphone level was below the speech threshold.", "Check the microphone device, the system volume, and the microphone permission."),
+    "speaker_no_sound": ("Speaker capture produced no sound", "The last Test speaker run detected no usable audio.", "Play Discord or game audio and test again. Check that the speaker source is the right device."),
+    "asr_latency_high": ("Speech recognition is slow", "The last recognition took about {seconds:.1f} seconds.", "Use a smaller model, a GPU, or low-latency segments."),
+    "translation_latency_high": ("Translation latency is high", "The last translation took about {seconds:.1f} seconds; rate limited {limits} times.", "Check the network and API rate limits, or use local translation."),
+    "audio_queue_backlog": ("Audio queue is falling behind", "Waited about {seconds:.1f} seconds; skipped {dropped} segments.", "Shorten the segments, use a faster model, or reduce the input load."),
+    "subtitle_latency_high": ("Subtitle latency is high", "The end-to-end p95 latency is about {seconds:.1f} seconds.", "Press Auto optimize to apply low-latency segment and VAD settings."),
+    "language_model_score_low": ("Language model score is low", "Last detected {language} with model score {score:.2f}, which is not a calibrated accuracy rate.", "If the subtitle language keeps changing, set Source language to a fixed language instead of auto."),
+    "language_model_score_unavailable": ("Language model score unavailable", "Last detected {language}, but the backend gave no model score.", "If the subtitle language keeps changing, set Source language to a fixed language instead of auto."),
+    "gpu_unavailable": ("GPU is unsupported or unavailable", "The last CUDA check found no usable GPU.", "Press Auto optimize to switch to the CPU and a smaller model, or check that the CUDA12 runtime is installed."),
+    "gpu_low_vram": ("GPU memory is insufficient", "The last CUDA check found about {vram} GB of VRAM.", "Press Auto optimize to use the medium model."),
+    "auto_tune_recommended": ("Automatic optimization is available", "{items}", "Press Auto optimize to apply the recommended settings."),
+    "recent_error": ("Recent error", "{error}", "Fix the issues listed above first. Open app.log to see recent events."),
 }
 
 
@@ -451,8 +484,16 @@ def missing_translation_keys(messages, language: str) -> set[str]:
     return set() if normalize_language(language) == "zh-TW" else set(messages) - ENGLISH.keys()
 
 
-def diagnostic_fields(language: str | None, code: str, action: str, title: str, detail: str, fix: str) -> tuple[str, str, str]:
-    if normalize_language(language) == "zh-TW":
+def diagnostic_fields(language: str | None, code: str, title: str, detail: str, fix: str, values: dict) -> tuple[str, str, str]:
+    """Return the texts of one diagnostic; list values are joined and known messages translated."""
+    entry = DIAGNOSTICS_ENGLISH.get(f"{code}.{values['variant']}" if "variant" in values else code)
+    if normalize_language(language) == "zh-TW" or entry is None:
         return title, detail, fix
-    english_title = DIAGNOSTIC_TITLES.get(code, code.replace("_", " ").capitalize())
-    return english_title, f"Detected by diagnostic check: {code}.", f"Use the recommended action: {action.replace('_', ' ')}."
+
+    def shown(value):
+        if isinstance(value, list):
+            return "; ".join(shown(item) for item in value)
+        return translate_known(language, value) if isinstance(value, str) else value
+
+    shown_values = {key: shown(value) for key, value in values.items()}
+    return tuple(text.format(**shown_values) for text in entry)

@@ -1,3 +1,5 @@
+import json
+import logging
 import queue
 import math
 import sys
@@ -8,7 +10,7 @@ import tkinter as tk
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 from typing import Literal
 
 from .app_controller import AppController, TaskResult, TaskState
@@ -17,7 +19,8 @@ from .audio import DeviceResolutionError, device_descriptor, device_identity, fi
 from .ai_auto_tuner import format_tuning_preview, recommend_tuning
 from .ai_memory import add_glossary_term
 from .ai_orchestrator import plan_session
-from .app_log import append_app_log
+from .app_log import acquire_single_instance, append_app_log, configure_logging, log_path
+from .asr import resident_model_available
 from .commands import command_choices
 from .config import APP_DIR, DEFAULT_CONFIG, SETTING_CHOICES, STATE_KEYS, SETTING_RANGES, clear_cache, clear_logs, ensure_glossary_file, load_config, log_files_to_clear, normalize_config, save_audio_devices, save_config, save_config_state, validate_language_pair
 from .engine import RealtimeEngine
@@ -25,7 +28,7 @@ from .logbook import conversation_log_usage
 from .localization import SUPPORTED_LANGUAGES, setup_guide_text, translate, translate_known
 from .models import MODEL_INVALID, MODEL_READY, cuda_hardware_from_check_output, list_models, model_available, model_install_message, models_dir, recommend_model
 from .paths import resource_root
-from .runtime import DEFAULT_RUNTIME_DIR, UPSTREAM_RUNTIME_RELEASE_URL, runtime_dir, runtime_install_message, runtime_status
+from .runtime import DEFAULT_RUNTIME_DIR, UPSTREAM_RUNTIME_RELEASE_URL, runtime_blocks_start, runtime_dir, runtime_install_message
 from .scenarios import SCENARIO_CHOICES, apply_scenario, scenario_key, scenario_label
 from .subtitle_export import export_subtitles
 from .tts import list_windows_sapi_voices
@@ -50,6 +53,8 @@ PERFORMANCE_CHOICES = ("low_latency", "balanced", "quality", "offline_light")
 CLOUD_PROVIDERS = ("google", "openai")
 AUDIO_DEVICE_KEYS = ("speaker_device", "microphone_device", "tts_output_device", "virtual_mic_input_device", "speaker_tts_output_device")
 RESTART_SETTING_KEYS = {"model", "models_path", "device", "compute_type", "runtime_dir", "speaker_device", "microphone_device", "speech_threshold", "segment_seconds", "performance_mode"}
+# These open another app dialog, so the diagnostics dialog closes first.
+DIALOG_CLOSING_ACTIONS = {"audio_settings", "optimize_settings"}
 SEVERITY_LABELS = {"error": "錯誤", "warning": "警告", "info": "提示"}
 UI_FONT = ("Microsoft JhengHei UI", 10)
 THEME = {
@@ -126,6 +131,7 @@ BASIC_SETTING_KEYS = {
     "speaker_device",
     "microphone_device",
     "tts_output_device",
+    "virtual_mic_input_device",
 }
 ADVANCED_SETTING_KEYS = {key for _label, key in SETTING_ROWS} - BASIC_SETTING_KEYS
 BASIC_BUTTON_TEXTS = {
@@ -161,6 +167,7 @@ SETTING_GROUPS = (
 )
 FIRST_RUN_ISSUE_CODES = {
     "runtime_missing",
+    "runtime_corrupt",
     "model_missing",
     "model_corrupt",
     "offline_translation_model_missing",
@@ -224,7 +231,8 @@ def latency_seconds_value(value) -> float | None:
 
 
 def status_message_is_error(message: str) -> bool:
-    return any(marker in message.casefold() for marker in ("找不到", "失敗", "沒有可用音訊裝置", "not found", "failed", "no audio device"))
+    # A healthy session's status may quote why recognition uses the slow mode.
+    return not message.startswith(("執行中", "Running")) and any(marker in message.casefold() for marker in ("找不到", "失敗", "沒有可用音訊裝置", "not found", "failed", "no audio device"))
 
 
 def overlay_clipboard_text(speaker: str, mine: str) -> str:
@@ -443,74 +451,88 @@ class Overlay(tk.Toplevel):
         work_area = _work_area(self, x, y) if (x, y) != (-1, -1) else _work_area(self)
         width = min(round(900 * scale), work_area[2] - work_area[0])
         self._width = width
-        self._min_height = height = round(96 * scale)
+        self._padding = (round(18 * scale), round(6 * scale))
+        self._min_height = round(96 * scale)
+        height = self._rest_height = self._height_for_font(font_size)
         if x < work_area[0]:
             x = work_area[0] + max(0, (work_area[2] - work_area[0] - width) // 2)
         if y < work_area[1]:
             y = work_area[3] - height - round(20 * scale)
-        x, y = clamp_window_position(x, y, width, height, work_area)
-        self.geometry(f"{width}x{height}{_geometry_offset(x, y)}")
+        # Top-left corner of the window at its resting height; longer text grows upward from the same bottom edge.
+        self._anchor = clamp_window_position(x, y, width, height, work_area)
+        self.geometry(f"{width}x{height}{_geometry_offset(*self._anchor)}")
         self.speaker = tk.StringVar(value="")
         self.mine = tk.StringVar(value="")
         self._drag = (0, 0)
         self.labels = []
         for row, (variable, color) in enumerate(((self.speaker, "#f5f5f5"), (self.mine, THEME["overlay_mine"]))):
-            label = tk.Label(self, textvariable=variable, fg=color, bg=THEME["overlay"], font=(UI_FONT[0], font_size), anchor="w")
-            label.grid(row=row, column=0, sticky="ew", padx=round(18 * scale), pady=round(6 * scale))
+            label = tk.Label(self, textvariable=variable, fg=color, bg=THEME["overlay"], font=(UI_FONT[0], font_size), anchor="w", justify="left", wraplength=width - 2 * self._padding[0], borderwidth=0, padx=0, pady=0)
+            label.grid(row=row, column=0, sticky="ew", padx=self._padding[0], pady=self._padding[1])
             self.labels.append(label)
         self.grid_columnconfigure(0, weight=1)
         self.bind("<ButtonPress-1>", self._start_drag)
         self.bind("<B1-Motion>", self._drag_to)
         self.bind("<ButtonRelease-1>", self._finish_drag)
-        self.bind("<Map>", lambda event: self._fit_height() if event.widget is self else None)
+        self.bind("<Map>", lambda event: self._refit() if event.widget is self else None)
 
     def _start_drag(self, event):
-        self._drag = (event.x, event.y)
+        growth = self.winfo_height() - self._rest_height
+        self._drag = (self.winfo_x() - event.x_root, self.winfo_y() + growth - event.y_root)
 
     def _drag_to(self, event):
-        self.geometry(_geometry_offset(self.winfo_x() + event.x - self._drag[0], self.winfo_y() + event.y - self._drag[1]))
+        self._anchor = x, y = event.x_root + self._drag[0], event.y_root + self._drag[1]
+        self.geometry(_geometry_offset(x, y - (self.winfo_height() - self._rest_height)))
 
     def _finish_drag(self, _event=None) -> None:
-        self.ensure_visible()
+        self._anchor = clamp_window_position(*self._anchor, self._width, self._rest_height, _work_area(self, *self._anchor))
+        self._refit()
         if self._moved is not None:
-            self._moved(self.winfo_x(), self.winfo_y())
+            self._moved(*self._anchor)
 
     def ensure_visible(self) -> None:
-        if not self.winfo_ismapped():
-            return
-        x, y = clamp_window_position(self.winfo_x(), self.winfo_y(), self.winfo_width(), self.winfo_height(), _work_area(self, self.winfo_x(), self.winfo_y()))
-        if (x, y) != (self.winfo_x(), self.winfo_y()):
-            self.geometry(_geometry_offset(x, y))
+        if self.winfo_ismapped():
+            self._refit()
 
-    def _fit_height(self) -> None:
-        self.update_idletasks()
-        height = max(self._min_height, self.winfo_reqheight())
-        self.geometry(f"{self._width}x{height}")
-        self.update_idletasks()
-        self.ensure_visible()
+    def _height_for_font(self, font_size: int) -> int:
+        line = tkfont.Font(self, font=(UI_FONT[0], font_size)).metrics("linespace")
+        return max(self._min_height, 2 * (line + 2 * self._padding[1]))
+
+    def _refit(self) -> None:
+        """Match the height to the text and place the window from its anchor, inside the work area."""
+        x, y = self._anchor
+        work_area = _work_area(self, x, y)
+        needed = sum(label.winfo_reqheight() + 2 * self._padding[1] for label in self.labels)
+        height = min(max(self._rest_height, needed), work_area[3] - work_area[1])
+        x, y = clamp_window_position(x, y + self._rest_height - height, self._width, height, work_area)
+        if (self._width, height, x, y) != (self.winfo_width(), self.winfo_height(), self.winfo_x(), self.winfo_y()):
+            self.geometry(f"{self._width}x{height}{_geometry_offset(x, y)}")
 
     def update_lines(self, speaker: str = "", mine: str = "") -> None:
         if speaker:
             self.speaker.set(speaker)
         if mine:
             self.mine.set(mine)
+        self._refit()
 
     def clear_lines(self) -> None:
         self.speaker.set("")
         self.mine.set("")
+        self._refit()
 
     def set_font_size(self, font_size: int) -> None:
         for label in self.labels:
             label.configure(font=(UI_FONT[0], font_size))
-        self._fit_height()
+        self._rest_height = self._height_for_font(font_size)
+        self._refit()
 
 
 class TranslatorApp(tk.Tk):
     def __init__(self, repo_root: Path | None = None):
+        config = load_config(APP_DIR)
         super().__init__()
         self._ui_scale = self.winfo_fpixels("1i") / 96
         self.repo_root = repo_root or resource_root()
-        self.config = load_config(APP_DIR)
+        self.config = config
         self._log_consent_granted = False
         self._model_download_cancel: threading.Event | None = None
         self._device_id_by_label: dict[str, str] = {"系統預設": ""}
@@ -569,6 +591,9 @@ class TranslatorApp(tk.Tk):
             controller.engine = value
         else:
             self.__dict__["_engine"] = value
+
+    def report_callback_exception(self, exc, val, tb) -> None:
+        logging.getLogger(__name__).error("Unhandled interface error", exc_info=(exc, val, tb))
 
     def _t(self, message: str, **values) -> str:
         return translate(self.config.get("app_language"), message, **values)
@@ -983,19 +1008,19 @@ class TranslatorApp(tk.Tk):
                 self.vars[key].set(self._device_label_by_id[current_identity])
             except (DeviceResolutionError, StopIteration):
                 try:
-                    label = f"{format_device_label(device_descriptor(identity))}（不可用，請重新選擇）"
+                    label = self._t("{device}（不可用，請重新選擇）", device=format_device_label(device_descriptor(identity)))
                 except DeviceResolutionError:
-                    label = "未知裝置（不可用，請重新選擇）"
+                    label = self._t("未知裝置（不可用，請重新選擇）")
                 self._device_id_by_label[label] = identity
                 self._device_label_by_id[identity] = label
                 self.vars[key].set(label)
         if config_changed:
-            save_config(APP_DIR, self.config)
+            self._persist(save_config, self.config)
         for key, widget in self.comboboxes.items():
             if key == "model":
                 widget.configure(values=models)
             elif key == "device":
-                widget.configure(values=[value for value in asr_devices if value in SETTING_CHOICES[key]] or sorted(SETTING_CHOICES[key]))
+                widget.configure(values=sorted({"auto", *asr_devices} & SETTING_CHOICES[key]))
             elif key == "compute_type":
                 widget.configure(values=[value for value in compute_types if value in SETTING_CHOICES[key]] or sorted(SETTING_CHOICES[key]))
             elif key != "tts_voice_name":
@@ -1028,9 +1053,10 @@ class TranslatorApp(tk.Tk):
 
     def _with_session_state(self, config: dict) -> dict:
         # The engine updates its own config copy; read its latest metrics and last sentence, even after it stopped.
+        # last_error belongs to the interface.
         engine = self.engine or self.__dict__.get("_last_engine")
         if engine is not None:
-            config.update({key: value for key, value in dict(engine.config).items() if key in STATE_KEYS})
+            config.update({key: value for key, value in dict(engine.config).items() if key in STATE_KEYS and key != "last_error"})
         return config
 
     def _config_from_vars(self) -> dict:
@@ -1126,12 +1152,20 @@ class TranslatorApp(tk.Tk):
         labels = {key: label for label, key in SETTING_ROWS} | {"models_path": "模型資料夾", "speaker_enabled": "擷取喇叭", "microphone_enabled": "擷取麥克風"}
         notice.set(self._t("需停止後重新開始以套用：{settings}", settings=", ".join(self._t(labels[key]) for key in sorted(changed))) if changed else "")
 
+    def _persist(self, save, config: dict, *args) -> None:
+        """Run save_config or save_config_state; a file that cannot be written is reported, not raised."""
+        try:
+            save(APP_DIR, config, *args)
+        except (OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Saving configuration failed: %s", exc)
+            self.status.set(self._t("設定儲存失敗：{error}", error=exc))
+
     def _set_last_error(self, message: str) -> None:
         self.config["last_error"] = message
         if "last_error" in self.vars:
             self.vars["last_error"].set(message)
         self.mode_text.set(self._mode_text())
-        save_config_state(APP_DIR, self.config, {"last_error"})
+        self._persist(save_config_state, self.config, {"last_error"})
 
     def _engine_status(self, message: str) -> None:
         self.status.set(message)
@@ -1276,7 +1310,7 @@ class TranslatorApp(tk.Tk):
         if "overlay_x" in self.vars:
             self.vars["overlay_x"].set(str(x))
             self.vars["overlay_y"].set(str(y))
-        save_config(APP_DIR, self.config)
+        self._persist(save_config, self.config)
 
     def _set_overlay_visible(self, visible: bool) -> None:
         if overlay_visibility_action(visible) == "show":
@@ -1401,13 +1435,21 @@ class TranslatorApp(tk.Tk):
         check = result.value
         assert check is not None
         status = check.status
-        ready = status["ready"] and model_available(config["model"], self.repo_root / "_models", models_dir(config))
+        blocked = runtime_blocks_start(status, resident_model_available())
+        ready = not blocked and model_available(config["model"], self.repo_root / "_models", models_dir(config))
         self._runtime_label.configure(style="Muted.TLabel" if ready else "Warning.TLabel")
         if status["ready"]:
             self.config["last_ffmpeg_failed"] = check.ffmpeg_failed
             self.vars["last_ffmpeg_failed"].set(str(check.ffmpeg_failed))
-            save_config_state(APP_DIR, self.config, {"last_ffmpeg_failed"})
+            self._persist(save_config_state, self.config, {"last_ffmpeg_failed"})
             note = self._t("runtime 已就緒；CPU：{cpu}；CUDA：{cuda}", cpu=self._t("可用" if status["cpu_ready"] else "不可用"), cuda=self._t("可用" if status["cuda_ready"] else "不可用"))
+            if not ready:
+                note += "; " + self._t("找不到模型：{model}", model=config["model"])
+            self.runtime_text.set(note)
+        elif status["corrupt"]:
+            self.runtime_text.set(self._t("runtime 未通過完整性驗證，程式不會使用它：{path}", path=status["path"]))
+        elif not blocked:
+            note = self._t("語音辨識已內建，可用 CPU 執行；有 NVIDIA 顯示卡時安裝 runtime 可加速")
             if not ready:
                 note += "; " + self._t("找不到模型：{model}", model=config["model"])
             self.runtime_text.set(note)
@@ -1417,10 +1459,8 @@ class TranslatorApp(tk.Tk):
             self.runtime_text.set(self._t("runtime 尚未就緒；請開啟 runtime 資料夾或匯入 runtime") if self.config.get("app_language") == "en" else runtime_install_message(runtime_dir(config), config.get("device", "auto")))
 
     def _diagnostic_message(self, issues) -> str:
-        config = self._config_from_vars()
         if not issues:
             return self._t("目前沒有發現需要處理的設定問題。")
-        log_path = Path(config.get("log_dir") or APP_DIR / "logs") / "app.log"
         lines = []
         for issue in issues:
             lines.append(
@@ -1430,7 +1470,7 @@ class TranslatorApp(tk.Tk):
                 f"{self._t('自動檢查結果：{code}', code=issue.code)}\n"
                 f"{self._t('建議修復步驟：{fix}', fix=issue.fix)}\n"
                 f"{self._t('一鍵修復按鈕：{action}', action=diagnostic_action_label(issue.action, self.config.get('app_language', 'zh-TW')))}\n"
-                f"{self._t('進階日誌：{path}', path=log_path)}"
+                f"{self._t('進階日誌：{path}', path=log_path(APP_DIR))}"
             )
         return "\n\n".join(lines)
 
@@ -1456,7 +1496,7 @@ class TranslatorApp(tk.Tk):
             if "setup_guide_shown" in self.vars:
                 self.vars["setup_guide_shown"].set("True")
             self.config["setup_guide_shown"] = True
-            save_config(APP_DIR, self.config)
+            self._persist(save_config, self.config)
 
     def _run_diagnostics(self) -> None:
         config = self._with_session_state(self._config_from_vars())
@@ -1470,13 +1510,14 @@ class TranslatorApp(tk.Tk):
     def _show_diagnostics(self, title: str, issues) -> None:
         message = self._diagnostic_message(issues)
         language = self.config.get("app_language", "zh-TW")
-        actions = [(diagnostic_action_label(action, language), lambda name=action: self._run_diagnostic_action(name)) for action in diagnostic_actions(issues)]
+        actions = [(diagnostic_action_label(action, language), lambda name=action: self._run_diagnostic_action(name), action not in DIALOG_CLOSING_ACTIONS) for action in diagnostic_actions(issues)]
         guide_label = self._t("設定指南")
-        if not any(label == guide_label for label, _callback in actions):
+        if not any(label == guide_label for label, *_rest in actions):
             actions.append((guide_label, self._show_setup_guide))
         self._show_text_dialog(title, message, actions)
 
-    def _show_text_dialog(self, title: str, message: str, actions: list[tuple[str, object]]) -> None:
+    def _show_text_dialog(self, title: str, message: str, actions: list[tuple]) -> None:
+        """Show text with (label, callback) buttons; a third True element keeps the dialog open after the callback."""
         window = tk.Toplevel(self)
         window.title(title)
         window.geometry(f"{self._px(760)}x{self._px(520)}")
@@ -1486,6 +1527,10 @@ class TranslatorApp(tk.Tk):
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text=title).pack(anchor="w")
+        if any(keep_open for _label, _callback, *keep_open in actions):
+            ttk.Label(frame, textvariable=self.status, style="Muted.TLabel", wraplength=self._px(720)).pack(side="bottom", fill="x", pady=(8, 0))
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="bottom", fill="x", pady=(12, 0))
 
         body = ttk.Frame(frame)
         body.pack(fill="both", expand=True, pady=(8, 0))
@@ -1497,12 +1542,10 @@ class TranslatorApp(tk.Tk):
         text.insert("1.0", message)
         text.configure(state="disabled")
 
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=(12, 0))
         for column in range(3):
             buttons.grid_columnconfigure(column, weight=1)
-        for index, (label, callback) in enumerate(actions):
-            ttk.Button(buttons, text=label, command=lambda cb=callback, dialog=window: self._run_dialog_action(dialog, cb)).grid(row=index // 3, column=index % 3, sticky="ew", padx=3, pady=3)
+        for index, (label, callback, *keep_open) in enumerate(actions):
+            ttk.Button(buttons, text=label, command=callback if any(keep_open) else lambda cb=callback, dialog=window: self._run_dialog_action(dialog, cb)).grid(row=index // 3, column=index % 3, sticky="ew", padx=3, pady=3)
         close_index = len(actions)
         ttk.Button(buttons, text=self._t("關閉視窗"), command=window.destroy).grid(row=close_index // 3, column=close_index % 3, sticky="ew", padx=3, pady=3)
 
@@ -1577,7 +1620,7 @@ class TranslatorApp(tk.Tk):
 
     def _recommend_ready(self, config: dict, result: RuntimeCheckResult) -> None:
         status = result.status
-        if not status["ready"]:
+        if runtime_blocks_start(status, resident_model_available()):
             self.status.set(self._t("找不到 runtime：{missing}", missing=", ".join(status["missing"])))
             self.vars["model"].set("medium")
             return
@@ -1585,7 +1628,7 @@ class TranslatorApp(tk.Tk):
         config["last_cuda_devices"] = devices
         config["last_vram_gb"] = vram_gb
         self.config.update({"last_cuda_devices": devices, "last_vram_gb": vram_gb})
-        save_config_state(APP_DIR, config, {"last_cuda_devices", "last_vram_gb"})
+        self._persist(save_config_state, config, {"last_cuda_devices", "last_vram_gb"})
         self.vars["last_cuda_devices"].set(str(devices))
         self.vars["last_vram_gb"].set(str(vram_gb))
         prefer_quality = language_value(self.vars["performance_mode"].get()) == "quality"
@@ -1636,7 +1679,7 @@ class TranslatorApp(tk.Tk):
         decision, devices, vram_gb = result
         before.update({"last_cuda_devices": devices, "last_vram_gb": vram_gb})
         self.config.update({"last_cuda_devices": devices, "last_vram_gb": vram_gb})
-        save_config_state(APP_DIR, before, {"last_cuda_devices", "last_vram_gb"})
+        self._persist(save_config_state, before, {"last_cuda_devices", "last_vram_gb"})
         if not decision.recommendations:
             self.status.set(self._t("設定已是建議值"))
             return
@@ -1734,7 +1777,7 @@ class TranslatorApp(tk.Tk):
 
     def _tts_tested(self, config: dict, result: TaskResult) -> None:
         self.config["last_tts_failed"] = result.error is not None
-        save_config_state(APP_DIR, self.config, {"last_tts_failed"})
+        self._persist(save_config_state, self.config, {"last_tts_failed"})
         if result.error is not None:
             self.status.set(self._t("TTS 測試失敗：{error}", error=result.error))
             messagebox.showerror(self._t("TTS 測試失敗"), str(result.error))
@@ -1750,7 +1793,7 @@ class TranslatorApp(tk.Tk):
     def _virtual_mic_tested(self, config: dict, result: TaskResult[bool]) -> None:
         active = bool(result.value) if result.error is None else False
         self.config["last_virtual_mic_failed"] = not active
-        save_config_state(APP_DIR, self.config, {"last_virtual_mic_failed"})
+        self._persist(save_config_state, self.config, {"last_virtual_mic_failed"})
         if result.error is not None:
             self.status.set(self._t("虛擬麥克風測試失敗：{error}", error=result.error))
             messagebox.showerror(self._t("虛擬麥克風測試失敗"), str(result.error))
@@ -1770,7 +1813,7 @@ class TranslatorApp(tk.Tk):
             return
         active = bool(result.value)
         self.config["last_speaker_quiet"] = not active
-        save_config_state(APP_DIR, self.config, {"last_speaker_quiet"})
+        self._persist(save_config_state, self.config, {"last_speaker_quiet"})
         self.status.set(self._t("喇叭已偵測到聲音" if active else "喇叭目前沒有偵測到聲音"))
 
     def _test_mic(self) -> None:
@@ -1784,7 +1827,7 @@ class TranslatorApp(tk.Tk):
 
     def _microphone_tested(self, config: dict, level: float) -> None:
         self.config["last_mic_quiet"] = level < float(config["speech_threshold"])
-        save_config_state(APP_DIR, self.config, {"last_mic_quiet"})
+        self._persist(save_config_state, self.config, {"last_mic_quiet"})
         self.status.set(self._t("麥克風音量 {level:.4f}", level=level))
 
     def _test_subtitles(self) -> None:
@@ -1817,25 +1860,35 @@ class TranslatorApp(tk.Tk):
             lambda: (
                 self.runtime_service.check(target, config.get("device", "auto"), config.get("compute_type", "auto"), verify_hashes=True),
                 self.model_service.status(config["model"], self.repo_root / "_models", app_models),
+                self.model_service.translation_ready(config),
             ),
             lambda result: self._start_checked(config, app_models, result),
             "啟動檢查失敗",
             task_name="start_check",
         )
 
-    def _start_checked(self, config: dict, app_models: Path, result: tuple[RuntimeCheckResult, str]) -> None:
+    def _start_checked(self, config: dict, app_models: Path, result: tuple[RuntimeCheckResult, str, bool]) -> None:
         if self._config_from_vars() != config:
             self.status.set(self._t("設定已在啟動檢查期間變更；請重新按開始"))
             return
-        runtime_check, current_model_status = result
+        runtime_check, current_model_status, translation_ready = result
         status = runtime_check.status
-        if not status["ready"]:
-            append_app_log(APP_DIR, "runtime_missing", missing=status["missing"])
-            error = self._t("找不到 runtime：{missing}", missing=", ".join(status["missing"]))
-            if "CUDA --checkcuda probe" in status["missing"]:
-                error += "；CUDA probe：" + status["cuda_probe_output"]
-            install_message = self._t("runtime 尚未就緒；請開啟 runtime 資料夾或匯入 runtime") if self.config.get("app_language") == "en" else runtime_install_message(runtime_dir(self.config), self.config.get("device", "auto"))
+        resident_available = resident_model_available()
+        if runtime_blocks_start(status, resident_available):
+            append_app_log(APP_DIR, "runtime_corrupt" if status["corrupt"] else "runtime_missing", missing=status["missing"])
+            offer_cpu = resident_available and not status["corrupt"]
+            if status["corrupt"]:
+                error = self._t("runtime 未通過完整性驗證，程式不會使用它：{path}", path=status["path"])
+                install_message = self._t("請用「匯入已解壓 runtime」重新安裝；只用 CPU 時也可以刪除這個資料夾後再開始。")
+            else:
+                error = self._t("找不到 runtime：{missing}", missing=", ".join(status["missing"]))
+                if "CUDA --checkcuda probe" in status["missing"]:
+                    error += "; CUDA probe: " + status["cuda_probe_output"]
+                install_message = self._t("runtime 尚未就緒；請開啟 runtime 資料夾或匯入 runtime") if self.config.get("app_language") == "en" else runtime_install_message(runtime_dir(self.config), self.config.get("device", "auto"))
+            if offer_cpu:
+                install_message = self._t("NVIDIA 顯示卡加速需要 runtime 內的 CUDA 元件。沒有 NVIDIA 顯示卡時請按「改用 CPU」，不必下載 runtime。") + "\n\n" + install_message
             self._show_text_dialog(self._t("runtime 不可用"), error + "\n\n" + install_message, [
+                *([(self._t("改用 CPU"), self._start_on_cpu)] if offer_cpu else []),
                 (self._t("匯入已解壓 runtime"), self._import_runtime),
                 (self._t("下載上游 runtime"), lambda: webbrowser.open(UPSTREAM_RUNTIME_RELEASE_URL)),
                 (self._t("一鍵診斷"), self._run_diagnostics),
@@ -1853,15 +1906,27 @@ class TranslatorApp(tk.Tk):
             self._set_last_error(error)
             self.status.set(error)
             return
+        if not translation_ready:
+            error = self._t("找不到離線翻譯模型：{source}、{target}", source=self._language_label(config["source_language"]), target=self._language_label(config["target_language"]))
+            append_app_log(APP_DIR, "translation_model_missing", source=config["source_language"], target=config["target_language"])
+            self._show_text_dialog(self._t("找不到離線翻譯模型"), error + "\n\n" + self._t("沒有模型就無法產生譯文。請下載離線翻譯模型（來源語言需為固定語言），或在進階設定填入「本機翻譯 URL」。"), [
+                (self._t("下載離線翻譯模型"), self._download_translation_models),
+                (self._t("仍要開始（只有原文）"), lambda: self._start_checked(self._config_from_vars(), app_models, (runtime_check, current_model_status, True))),
+                (self._t("一鍵診斷"), self._run_diagnostics),
+            ])
+            self._set_last_error(error)
+            self.status.set(error)
+            return
         devices, vram_gb = cuda_hardware_from_check_output(status["cuda_probe_output"]) if status["cuda_ready"] else (0, 0)
         config.update({"last_cuda_devices": devices, "last_vram_gb": vram_gb})
         self.config.update({"last_cuda_devices": devices, "last_vram_gb": vram_gb})
-        save_config_state(APP_DIR, config, {"last_cuda_devices", "last_vram_gb"})
+        self._persist(save_config_state, config, {"last_cuda_devices", "last_vram_gb"})
         recommendations = recommend_tuning(config, devices, vram_gb) if config.get("ai_auto_optimize", True) else []
         if recommendations:
             self.status.set(self._t("自動優化有 {count} 項建議；請按「自動優化」預覽並確認", count=len(recommendations)))
         self._set_last_error("")
         append_app_log(APP_DIR, "start", model=config["model"], provider=config["provider"])
+        config["last_asr_failed"] = False
         engine = RealtimeEngine(
             self.repo_root,
             config,
@@ -1875,10 +1940,21 @@ class TranslatorApp(tk.Tk):
         else:
             self._session_config = config.copy()
 
+    def _start_on_cpu(self) -> None:
+        self.vars["device"].set("cpu")
+        if "float16" in self.vars["compute_type"].get():
+            self.vars["compute_type"].set("auto")
+        self._start()
+
     def _engine_started(self, result: TaskResult) -> None:
         self._update_restart_notice()
+        engine = self.__dict__.get("_last_engine")
         if result.error is not None:
             self._engine_status(self._t("啟動失敗：{error}", error=result.error))
+        elif engine is not None and not engine.running and engine.config.get("last_asr_failed"):
+            error = self._t("語音辨識無法啟動：{error}", error=self.status.get())
+            self._set_last_error(error)
+            self.status.set(error)
 
     def _stop(self) -> None:
         cancelled = self.controller.cancel("start_check")
@@ -1952,8 +2028,7 @@ class TranslatorApp(tk.Tk):
         self.status.set(self._t("快取已清除"))
 
     def _open_logs(self) -> None:
-        self._save()
-        path = Path(self.config.get("log_dir") or APP_DIR / "logs")
+        path = log_path(APP_DIR).parent
         path.mkdir(parents=True, exist_ok=True)
         subprocess.Popen(["explorer", str(path)])
 
@@ -2010,6 +2085,7 @@ class TranslatorApp(tk.Tk):
                 return None
             title = self._t("確認清除紀錄")
             message = self._t("將清除 {count} 個紀錄檔：\n{path}\n\n此動作無法復原。是否繼續？", count=len(files), path=target.resolve())
+        message += "\n" + self._t("已匯出的字幕會保留。")
         if include_cache:
             message += "\n" + self._t("翻譯與音訊快取也會一併清除。")
         if not messagebox.askyesno(title, message):
@@ -2034,6 +2110,19 @@ class TranslatorApp(tk.Tk):
             self.overlay.clear_lines()
 
 
+def _startup_message(kind: str, message: str, **values) -> None:
+    """Show a message box before the main window exists, in the saved interface language."""
+    try:
+        language = json.loads((APP_DIR / "config" / "settings.json").read_text(encoding="utf-8"))["settings"]["app_language"]
+    except (OSError, ValueError, KeyError, TypeError):
+        language = DEFAULT_CONFIG["app_language"]
+    root = tk.Tk()
+    root.withdraw()
+    show = messagebox.showerror if kind == "error" else messagebox.showinfo
+    show(translate(language, "程式無法啟動") if kind == "error" else "Realtime Audio Translator", translate(language, message, **values), parent=root)
+    root.destroy()
+
+
 def main() -> None:
     try:
         import ctypes
@@ -2042,4 +2131,15 @@ def main() -> None:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except (AttributeError, OSError):
         pass
-    TranslatorApp().mainloop()
+    instance = acquire_single_instance()
+    if instance is None:
+        _startup_message("info", "程式已在執行中，請使用已開啟的視窗。")
+        return
+    configure_logging(APP_DIR)
+    try:
+        app = TranslatorApp()
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Startup failed")
+        _startup_message("error", "{error}\n\n若設定檔遭其他程式鎖定，請關閉該程式後重試；若設定檔損毀，請將它與同名的 .bak 檔改名備份，再重新啟動以使用預設值：\n{path}\n\n詳細紀錄：{log}", error=exc, path=APP_DIR / "config" / "settings.json", log=log_path(APP_DIR))
+        return
+    app.mainloop()

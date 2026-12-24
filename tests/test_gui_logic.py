@@ -9,6 +9,7 @@ from realtime_audio_translator.config import DEFAULT_CONFIG, _has_reparse_point,
 from realtime_audio_translator.diagnostics import DiagnosticIssue, collect_diagnostics
 from realtime_audio_translator.engine import RealtimeEngine, audio_devices_overlap, direction_label, drain_queue, overlay_text_from_config, safe_target_language
 from realtime_audio_translator.gui import LANGUAGE_CHOICES, PERFORMANCE_CHOICES, PROVIDER_CHOICES, TARGET_LANGUAGE_CHOICES, TTS_PROVIDER_CHOICES, TranslatorApp, _geometry_offset, clamp_window_position, conversation_log_notice, diagnostic_action_label, diagnostic_actions, first_run_setup_action, first_run_wizard_needed, language_lock_value, language_value, latency_seconds_value, main_status_summary, mode_notice, overlay_clipboard_text, overlay_font_size_value, overlay_hold_seconds_value, overlay_opacity_value, overlay_visibility_action, performance_segment_seconds, responsive_button_columns, setup_guide_actions, setup_guide_message, status_message_is_error, subtitle_updates_allowed, swap_language_values, troubleshooting_action, visible_button_texts, visible_setting_keys
+from realtime_audio_translator.localization import translate
 
 
 class GuiLogicTests(unittest.TestCase):
@@ -237,6 +238,16 @@ class GuiLogicTests(unittest.TestCase):
 
         app._lists_ready(1, TaskResult(value=([mic, speaker], [], [], [])))
 
+        app.config["app_language"] = "en"
+        app.config["microphone_device"] = "broken"
+        app.comboboxes["device"] = Mock()
+        with patch("realtime_audio_translator.gui.save_config"):
+            app._lists_ready(1, TaskResult(value=([mic, speaker], [], ["cpu", "cuda", "mps"], [])))
+        app.vars["microphone_device"].set.assert_called_with("Unknown device (unavailable; select again)")
+        self.assertEqual(app.comboboxes["device"].configure.call_args.kwargs["values"], ["auto", "cpu", "cuda"])
+        app.config = DEFAULT_CONFIG.copy()
+        app._lists_ready(1, TaskResult(value=([mic, speaker], [], [], [])))
+
         self.assertEqual(app.comboboxes["microphone_device"].configure.call_args.kwargs["values"], ["系統預設", format_device_label(mic)])
         self.assertEqual(app.comboboxes["tts_output_device"].configure.call_args.kwargs["values"], ["系統預設", format_device_label(speaker)])
         self.assertEqual(app._device_id_by_label[format_device_label(mic)], device_identity(mic))
@@ -320,6 +331,7 @@ class GuiLogicTests(unittest.TestCase):
             with patch("realtime_audio_translator.gui.APP_DIR", root), patch("realtime_audio_translator.gui.log_files_to_clear", return_value=[logs / "session.jsonl"]), patch("realtime_audio_translator.gui.messagebox.askyesno", return_value=False) as confirm:
                 self.assertIsNone(app._confirm_log_cleanup())
                 self.assertIn("無法復原", confirm.call_args.args[1])
+                self.assertIn("已匯出的字幕會保留", confirm.call_args.args[1])
                 self.assertIsNone(app._confirm_log_cleanup(include_cache=True))
                 self.assertIn("快取", confirm.call_args.args[1])
                 confirm.return_value = True
@@ -821,8 +833,16 @@ class GuiLogicTests(unittest.TestCase):
     def test_start_failures_offer_repair_actions(self):
         from realtime_audio_translator.models import MODEL_READY
 
-        for ready, model_status, expected in ((False, MODEL_READY, ["匯入已解壓 runtime", "下載上游 runtime", "一鍵診斷"]), (True, "missing", ["下載模型", "一鍵診斷"])):
-            with self.subTest(ready=ready):
+        repair = ["匯入已解壓 runtime", "下載上游 runtime", "一鍵診斷"]
+        absent = {"ready": False, "corrupt": False, "device": "cuda", "path": "runtime"}
+        for resident, state, model_status, translation_ready, expected in (
+            (False, absent | {"device": "auto"}, MODEL_READY, True, repair),
+            (True, absent, MODEL_READY, True, ["改用 CPU", *repair]),
+            (True, absent | {"device": "auto", "corrupt": True}, MODEL_READY, True, repair),
+            (True, absent | {"device": "auto"}, "missing", True, ["下載模型", "一鍵診斷"]),
+            (True, absent | {"device": "cpu"}, MODEL_READY, False, ["下載離線翻譯模型", "仍要開始（只有原文）", "一鍵診斷"]),
+        ):
+            with self.subTest(expected=expected, state=state):
                 app = TranslatorApp.__new__(TranslatorApp)
                 app.config = DEFAULT_CONFIG.copy()
                 config = app.config.copy()
@@ -830,13 +850,219 @@ class GuiLogicTests(unittest.TestCase):
                 app._show_text_dialog = Mock()
                 app._set_last_error = Mock()
                 app.status = Mock()
-                check = SimpleNamespace(status={"ready": ready, "missing": ["faster-whisper-xxl.exe"], "cuda_probe_output": ""})
-                with patch("realtime_audio_translator.gui.append_app_log"), patch("realtime_audio_translator.gui.RealtimeEngine") as engine:
-                    app._start_checked(config, Path("models"), (check, model_status))
+                check = SimpleNamespace(status=state | {"missing": ["faster-whisper-xxl.exe"], "cuda_probe_output": "", "cuda_ready": False})
+                with patch("realtime_audio_translator.gui.append_app_log"), patch("realtime_audio_translator.gui.RealtimeEngine") as engine, patch("realtime_audio_translator.gui.resident_model_available", return_value=resident):
+                    app._start_checked(config, Path("models"), (check, model_status, translation_ready))
                 engine.assert_not_called()
                 labels = [label for label, _callback in app._show_text_dialog.call_args.args[2]]
                 self.assertEqual(labels, expected)
                 app._set_last_error.assert_called_once()
+
+    def test_cpu_start_needs_no_runtime_and_cpu_button_restarts(self):
+        from realtime_audio_translator.models import MODEL_READY
+
+        for device in ("cpu", "auto"):
+            app = TranslatorApp.__new__(TranslatorApp)
+            app.config = DEFAULT_CONFIG | {"device": device}
+            app.repo_root = Path()
+            app._config_from_vars = lambda: app.config.copy()
+            app._show_text_dialog = Mock()
+            app._set_last_error = Mock()
+            app.status = Mock()
+            app.controller = Mock()
+            status = {"ready": False, "corrupt": False, "device": device, "missing": ["ffmpeg.exe"], "cuda_ready": False}
+            with patch("realtime_audio_translator.gui.append_app_log"), patch("realtime_audio_translator.gui.save_config_state"), patch("realtime_audio_translator.gui.RealtimeEngine") as engine, patch("realtime_audio_translator.gui.resident_model_available", return_value=True):
+                app._start_checked(app.config.copy(), Path("models"), (SimpleNamespace(status=status), MODEL_READY, True))
+            engine.assert_called_once()
+            app._show_text_dialog.assert_not_called()
+
+        app.vars = {"device": Mock(), "compute_type": Mock(get=Mock(return_value="int8_float16"))}
+        app._start = Mock()
+        app._start_on_cpu()
+        app.vars["device"].set.assert_called_once_with("cpu")
+        app.vars["compute_type"].set.assert_called_once_with("auto")
+        app._start.assert_called_once()
+
+    def test_starting_without_translation_model_is_not_seen_as_changed_settings(self):
+        from realtime_audio_translator.models import MODEL_READY
+
+        app = TranslatorApp.__new__(TranslatorApp)
+        app.config = DEFAULT_CONFIG.copy()
+        app.repo_root = Path()
+        app.vars = {}
+        app.mode_text = Mock()
+        app._config_from_vars = lambda: app.config.copy()
+        app._show_text_dialog = Mock()
+        app.status = Mock()
+        app.controller = Mock()
+        check = SimpleNamespace(status={"ready": True, "cuda_ready": False})
+        with patch("realtime_audio_translator.gui.append_app_log"), patch("realtime_audio_translator.gui.save_config_state"), patch("realtime_audio_translator.gui.RealtimeEngine") as engine:
+            app._start_checked(app.config.copy(), Path("models"), (check, MODEL_READY, False))
+            engine.assert_not_called()
+            dict(app._show_text_dialog.call_args.args[2])["仍要開始（只有原文）"]()
+            engine.assert_called_once()
+
+    def test_speech_recognition_failure_shows_the_cause(self):
+        from realtime_audio_translator.app_controller import TaskResult
+
+        app = TranslatorApp.__new__(TranslatorApp)
+        app.config = DEFAULT_CONFIG.copy()
+        app.engine = None
+        app.vars = {}
+        app.mode_text = Mock()
+        app.status = Mock(get=Mock(return_value="runtime 未通過完整性驗證：C:/runtime"))
+        app._last_engine = SimpleNamespace(running=False, config={"last_asr_failed": True, "last_error": "old"})
+        with patch("realtime_audio_translator.gui.save_config_state"):
+            app._engine_started(TaskResult())
+        issue = next(item for item in collect_diagnostics(app._with_session_state(app.config.copy()), Path()) if item.code == "asr_runtime_failed")
+        self.assertIn("未通過完整性驗證", issue.detail)
+
+    def test_unwritable_state_file_is_reported_without_raising(self):
+        app = TranslatorApp.__new__(TranslatorApp)
+        app.config = DEFAULT_CONFIG.copy()
+        app.vars = {}
+        app.mode_text = Mock()
+        app.status = Mock()
+        with patch("realtime_audio_translator.gui.save_config_state", side_effect=OSError("locked")), self.assertLogs("realtime_audio_translator.gui", "WARNING"):
+            app._set_last_error("x")
+        self.assertIn("locked", app.status.set.call_args.args[0])
+
+    def test_logs_open_and_are_named_at_the_real_app_log(self):
+        app = TranslatorApp.__new__(TranslatorApp)
+        app.config = DEFAULT_CONFIG.copy()
+        issue = DiagnosticIssue("recent_error", "warning", "t", "d", "f", "open_logs")
+        with tempfile.TemporaryDirectory() as tmp, patch("realtime_audio_translator.gui.APP_DIR", Path(tmp)), patch("realtime_audio_translator.gui.subprocess.Popen") as popen:
+            app._open_logs()
+            self.assertIn(str(Path(tmp) / "logs" / "app.log"), app._diagnostic_message([issue]))
+            popen.assert_called_once_with(["explorer", str(Path(tmp) / "logs")])
+
+    def test_diagnostics_dialog_stays_open_except_for_actions_with_their_own_dialog(self):
+        app = TranslatorApp.__new__(TranslatorApp)
+        app.config = DEFAULT_CONFIG.copy()
+        app._show_text_dialog = Mock()
+        issues = [DiagnosticIssue(action, "error", "", "", "", action) for action in ("download_model", "audio_settings")]
+        app._show_diagnostics("x", issues)
+        keep = {label: any(rest) for label, _callback, *rest in app._show_text_dialog.call_args.args[2]}
+        self.assertEqual(keep, {"下載模型": True, diagnostic_action_label("audio_settings"): False, "設定指南": False})
+
+    def test_dialog_actions_and_status_fit_the_window(self):
+        import tkinter as tk
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        root.withdraw()
+        try:
+            root.config = DEFAULT_CONFIG.copy()
+            root.status = tk.StringVar(root, "ready")
+            root._px = lambda value: round(value)
+            root._t = lambda message: message
+            root._run_dialog_action = lambda window, callback: TranslatorApp._run_dialog_action(root, window, callback)
+            called = []
+            with patch.object(tk.Toplevel, "transient"), patch.object(tk.Toplevel, "grab_set"):
+                TranslatorApp._show_text_dialog(root, "t", "m", [("keep", lambda: called.append("keep"), True), ("close", lambda: called.append("close"))])
+            window = next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+            window.geometry("+-9000+-9000")
+            window.update()
+
+            def widgets(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from widgets(child)
+
+            for child in widgets(window):
+                self.assertLessEqual(child.winfo_rooty() + child.winfo_height(), window.winfo_rooty() + window.winfo_height())
+            buttons = {child.cget("text"): child for child in widgets(window) if child.winfo_class() == "TButton"}
+            buttons["keep"].invoke()
+            self.assertTrue(window.winfo_exists())
+            buttons["close"].invoke()
+            self.assertFalse(window.winfo_exists())
+            self.assertEqual(called, ["keep", "close"])
+        finally:
+            root.destroy()
+
+    def test_overlay_wraps_long_text_and_grows_upward_without_drift(self):
+        import tkinter as tk
+        from realtime_audio_translator.gui import Overlay
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        root.withdraw()
+        moved = Mock()
+        try:
+            with patch("realtime_audio_translator.gui._work_area", return_value=(-9000, -9000, -7000, -8000)):
+                overlay = Overlay(root, False, 1, 18, x=-8900, y=-8300, moved=moved)
+                root.update()
+
+                def box():
+                    return overlay.winfo_x(), overlay.winfo_y(), overlay.winfo_width(), overlay.winfo_height()
+
+                rest = box()
+                bottom = rest[1] + rest[3]
+                long_text = "這是一段很長的字幕內容" * 20
+                for _ in range(3):
+                    overlay.update_lines(long_text, long_text)
+                    root.update()
+                    tall = box()
+                    self.assertGreater(tall[3], rest[3])
+                    self.assertEqual((tall[0], tall[2], tall[1] + tall[3]), (rest[0], rest[2], bottom))
+                    self.assertLessEqual(overlay.labels[0].winfo_reqwidth(), rest[2])
+                    self.assertGreaterEqual(overlay.labels[1].winfo_height(), overlay.labels[1].winfo_reqheight())
+                    with patch.object(overlay, "geometry", wraps=overlay.geometry) as geometry:
+                        overlay.update_lines(long_text, long_text)
+                        geometry.assert_not_called()
+                    overlay.clear_lines()
+                    root.update()
+                    self.assertEqual(box(), rest)
+
+                overlay.update_lines(long_text, long_text)
+                root.update()
+                tall = box()
+                overlay._start_drag(SimpleNamespace(x_root=100, y_root=100))
+                overlay._drag_to(SimpleNamespace(x_root=150, y_root=70))
+                overlay._finish_drag()
+                root.update()
+                self.assertEqual(box(), (tall[0] + 50, tall[1] - 30, tall[2], tall[3]))
+                overlay.clear_lines()
+                root.update()
+                self.assertEqual(box(), (rest[0] + 50, rest[1] - 30, rest[2], rest[3]))
+                moved.assert_called_once_with(rest[0] + 50, rest[1] - 30)
+
+                overlay.update_lines("字" * 9000)
+                root.update()
+                self.assertEqual((overlay.winfo_y(), overlay.winfo_height()), (-9000, 1000))
+        finally:
+            root.destroy()
+
+    def test_main_reports_second_instance_and_unreadable_settings(self):
+        from realtime_audio_translator import gui
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "config" / "settings.json"
+            settings.parent.mkdir()
+            settings.write_text('{"settings": {"app_language": "en"}}', encoding="utf-8")
+            with patch.object(gui, "APP_DIR", Path(tmp)), patch("ctypes.windll", create=True), patch.object(gui, "configure_logging") as configure, patch.object(gui.tk, "Tk") as window, patch.object(gui, "messagebox") as box, patch.object(gui, "acquire_single_instance", return_value=None) as acquire:
+                gui.main()
+                self.assertIn("already running", box.showinfo.call_args.args[1])
+                configure.assert_not_called()
+
+                acquire.return_value = object()
+                for error in (OSError("locked"), ValueError("damaged")):
+                    with patch.object(gui, "load_config", side_effect=error), self.assertLogs("realtime_audio_translator.gui", "ERROR"):
+                        gui.main()
+                    self.assertIn(str(error), box.showerror.call_args.args[1])
+                    self.assertIn("settings.json", box.showerror.call_args.args[1])
+                configure.assert_called_with(Path(tmp))
+                self.assertEqual(window.call_count, 3)
+
+    def test_tk_callback_errors_go_to_the_log(self):
+        app = TranslatorApp.__new__(TranslatorApp)
+        with self.assertLogs("realtime_audio_translator.gui", "ERROR") as logs:
+            app.report_callback_exception(ValueError, ValueError("bad callback"), None)
+        self.assertIn("bad callback", logs.output[0])
 
     def test_every_tool_button_belongs_to_exactly_one_group(self):
         import re
@@ -942,7 +1168,7 @@ class GuiLogicTests(unittest.TestCase):
         self.assertIn("進階日誌", gui_source)
         self.assertIn("SEVERITY_LABELS", gui_source)
         self.assertIn("錯誤", gui_source)
-        self.assertIn("app.log", gui_source)
+        self.assertIn("path=log_path(APP_DIR)", gui_source)
         self.assertIn("plan_session", gui_source)
         self.assertIn('config["last_cuda_devices"] = devices', gui_source)
         self.assertIn('config["last_vram_gb"] = vram_gb', gui_source)
@@ -1019,6 +1245,10 @@ class GuiLogicTests(unittest.TestCase):
         self.assertTrue(status_message_is_error("沒有可用音訊裝置"))
         self.assertTrue(status_message_is_error("Speaker: translation failed: timeout"))
         self.assertFalse(status_message_is_error("執行中"))
+        for language in ("zh-TW", "en"):
+            reason = translate(language, "辨識以相容模式執行，速度較慢：{reason}", reason="Library cublas64_12.dll is not found")
+            self.assertFalse(status_message_is_error(translate(language, "執行中") + "；" + reason))
+            self.assertTrue(status_message_is_error(translate(language, "部分可用；{sources}擷取失敗；請停止後重新啟動", sources="x") + "；" + reason))
 
     def test_diagnostic_action_label_shows_user_button_names(self):
         self.assertEqual(diagnostic_action_label("open_runtime"), "開啟 runtime 資料夾 / 下載 runtime")
@@ -1040,6 +1270,7 @@ class GuiLogicTests(unittest.TestCase):
         self.assertIn("speaker_device", simple)
         self.assertIn("microphone_device", simple)
         self.assertIn("tts_output_device", simple)
+        self.assertIn("virtual_mic_input_device", simple)
         self.assertNotIn("performance_mode", simple)
         self.assertNotIn("local_translate_url", simple)
         self.assertNotIn("model", simple)

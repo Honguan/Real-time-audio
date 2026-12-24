@@ -1,15 +1,18 @@
 import hashlib
 import importlib.metadata
 import json
+import logging
 import os
 import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 
 from .archive_install import atomic_replace_tree, safe_extract_zip, verify_install_manifest, write_install_manifest
+from .localization import translate
 from .models import models_dir
 
 
@@ -197,6 +200,14 @@ class OfflineTranslationRegistry:
             return translated
 
 
+def _complete_zip(path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return archive.testzip() is None
+    except (OSError, EOFError, zipfile.BadZipFile, zlib.error):
+        return False
+
+
 def install_translation_models(config: dict) -> int:
     with _MODEL_LOCK:
         models_path = translation_models_dir(config)
@@ -204,38 +215,41 @@ def install_translation_models(config: dict) -> int:
         packages_dir.mkdir(parents=True, exist_ok=True)
         installed = 0
         for model_file in models_path.glob("*.argosmodel"):
-            with zipfile.ZipFile(model_file) as archive:
-                metadata_names = [PurePosixPath(name.replace("\\", "/")) for name in archive.namelist() if name.replace("\\", "/").endswith("/metadata.json")]
-            if len(metadata_names) == 1 and len(metadata_names[0].parts) == 2:
-                existing = packages_dir / metadata_names[0].parts[0]
-                if _verified_package(existing):
-                    continue
-            with tempfile.TemporaryDirectory(prefix=".argos-install-", dir=models_path) as temp:
-                staging = Path(temp) / "packages"
-                safe_extract_zip(model_file, staging)
-                metadata_paths = list(staging.glob("*/metadata.json"))
-                if len(metadata_paths) != 1:
-                    raise RuntimeError(f"Argos 模型必須包含一個頂層 metadata.json：{model_file.name}")
-                package_dir = metadata_paths[0].parent
-                if any(path.relative_to(staging).parts[0] != package_dir.name for path in staging.rglob("*")):
-                    raise RuntimeError(f"Argos 模型包含多個頂層目錄：{model_file.name}")
-                try:
-                    metadata = json.loads(metadata_paths[0].read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    raise RuntimeError(f"Argos 模型 metadata 無效：{model_file.name}") from exc
-                if not isinstance(metadata, dict) or not metadata.get("from_code") or not metadata.get("to_code"):
-                    raise RuntimeError(f"Argos 模型 metadata 缺少語言代碼：{model_file.name}")
-                if not (package_dir / "model").is_dir() or not (package_dir / "sentencepiece.model").is_file():
-                    raise RuntimeError(f"Argos 模型內容不完整：{model_file.name}")
-                write_install_manifest(package_dir)
-                if not verify_install_manifest(package_dir, verify_hashes=True):
-                    raise RuntimeError(f"Argos 模型 manifest 驗證失敗：{model_file.name}")
-                target = packages_dir / package_dir.name
-                if _verified_package(target):
-                    continue
-                atomic_replace_tree(package_dir, target)
-                _VERIFIED_PACKAGES.pop(target, None)
-                installed += 1
+            try:
+                with zipfile.ZipFile(model_file) as archive:
+                    metadata_names = [PurePosixPath(name.replace("\\", "/")) for name in archive.namelist() if name.replace("\\", "/").endswith("/metadata.json")]
+                if len(metadata_names) == 1 and len(metadata_names[0].parts) == 2:
+                    existing = packages_dir / metadata_names[0].parts[0]
+                    if _verified_package(existing):
+                        continue
+                with tempfile.TemporaryDirectory(prefix=".argos-install-", dir=models_path) as temp:
+                    staging = Path(temp) / "packages"
+                    safe_extract_zip(model_file, staging)
+                    metadata_paths = list(staging.glob("*/metadata.json"))
+                    if len(metadata_paths) != 1:
+                        raise RuntimeError(f"Argos 模型必須包含一個頂層 metadata.json：{model_file.name}")
+                    package_dir = metadata_paths[0].parent
+                    if any(path.relative_to(staging).parts[0] != package_dir.name for path in staging.rglob("*")):
+                        raise RuntimeError(f"Argos 模型包含多個頂層目錄：{model_file.name}")
+                    try:
+                        metadata = json.loads(metadata_paths[0].read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError) as exc:
+                        raise RuntimeError(f"Argos 模型 metadata 無效：{model_file.name}") from exc
+                    if not isinstance(metadata, dict) or not metadata.get("from_code") or not metadata.get("to_code"):
+                        raise RuntimeError(f"Argos 模型 metadata 缺少語言代碼：{model_file.name}")
+                    if not (package_dir / "model").is_dir() or not (package_dir / "sentencepiece.model").is_file():
+                        raise RuntimeError(f"Argos 模型內容不完整：{model_file.name}")
+                    write_install_manifest(package_dir)
+                    if not verify_install_manifest(package_dir, verify_hashes=True):
+                        raise RuntimeError(f"Argos 模型 manifest 驗證失敗：{model_file.name}")
+                    target = packages_dir / package_dir.name
+                    if _verified_package(target):
+                        continue
+                    atomic_replace_tree(package_dir, target)
+                    _VERIFIED_PACKAGES.pop(target, None)
+                    installed += 1
+            except (EOFError, zipfile.BadZipFile, zlib.error) as exc:
+                logging.getLogger(__name__).warning("Skipping invalid Argos model %s (%s)", model_file.name, type(exc).__name__)
         return installed
 
 
@@ -283,7 +297,7 @@ def download_translation_models(
             raise RuntimeError(f"找不到 {source_code} 到 {target_code} 的離線翻譯模型")
         url = str(package["links"][0])
         model_path = models_path / Path(url).name
-        if not model_path.exists():
+        if not _complete_zip(model_path):
             temporary = None
             try:
                 with tempfile.NamedTemporaryFile(prefix=f".{model_path.name}-", suffix=".tmp", dir=models_path, delete=False) as handle:
@@ -293,6 +307,8 @@ def download_translation_models(
                         for block in response.iter_content(1024 * 1024):
                             if block:
                                 handle.write(block)
+                if not _complete_zip(temporary):
+                    raise RuntimeError(translate(config.get("app_language"), "下載的離線翻譯模型不是完整的 ZIP 檔，請稍後再試：{name}", name=model_path.name))
                 os.replace(temporary, model_path)
             finally:
                 if temporary is not None:

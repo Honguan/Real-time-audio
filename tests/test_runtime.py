@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from realtime_audio_translator.archive_install import verify_install_manifest, write_install_manifest
-from realtime_audio_translator.runtime import DEFAULT_RUNTIME_DIR, install_runtime_from, runtime_dir, runtime_install_message, runtime_status, whisper_exe
+from realtime_audio_translator.runtime import DEFAULT_RUNTIME_DIR, install_runtime_from, runtime_blocks_start, runtime_dir, runtime_install_message, runtime_status, whisper_exe
 
 
 class RuntimeTests(unittest.TestCase):
@@ -59,6 +59,24 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(status["ready"])
             self.assertTrue(status["cuda_ready"])
             self.assertEqual(status["cuda_probe_output"], "CUDA device: 1")
+
+    def test_only_cuda_or_a_damaged_runtime_blocks_the_in_app_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for device in ("cpu", "auto"):
+                self.assertFalse(runtime_blocks_start(runtime_status(root, device), True))
+                self.assertTrue(runtime_blocks_start(runtime_status(root, device), False))
+            self.assertTrue(runtime_blocks_start(runtime_status(root, "cuda"), True))
+            self.assertFalse(runtime_status(root / "absent")["corrupt"])
+
+            (root / "faster-whisper-xxl.exe").write_text("exe", encoding="utf-8")
+            (root / "ffmpeg.exe").write_text("ff", encoding="utf-8")
+            (root / "_xxl_data").mkdir()
+            write_install_manifest(root)
+            (root / "ffmpeg.exe").write_text("xx", encoding="utf-8")
+            status = runtime_status(root, "cpu", verify_hashes=True)
+            self.assertTrue(status["corrupt"])
+            self.assertTrue(runtime_blocks_start(status, True))
 
     def test_runtime_status_rejects_exe_directories(self):
         with tempfile.TemporaryDirectory() as tmp:

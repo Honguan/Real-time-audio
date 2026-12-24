@@ -14,7 +14,14 @@ class TuningRecommendation:
 def recommend_tuning(config: dict, cuda_devices: int, vram_gb: int) -> list[TuningRecommendation]:
     recommendations: list[TuningRecommendation] = []
     model = config.get("model", "")
-    if cuda_devices < 1 and config.get("device") != "cpu":
+    if cuda_devices < 1 and config.get("device") == "auto" and str(model).startswith("large"):
+        recommendations.append(TuningRecommendation(
+            "use_cpu_medium",
+            "切換 medium 模型",
+            "未偵測到 CUDA GPU，使用 CPU 執行 large 模型延遲會很高",
+            {"model": "medium"},
+        ))
+    elif cuda_devices < 1 and config.get("device") not in ("cpu", "auto"):
         changes = {"device": "cpu", "compute_type": "int8"}
         title = "切換 CPU 模式"
         if str(model).startswith("large"):

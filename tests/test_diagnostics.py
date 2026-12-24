@@ -2,10 +2,11 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 from realtime_audio_translator.archive_install import write_install_manifest
 from realtime_audio_translator.audio import device_identity
 from realtime_audio_translator.config import DEFAULT_CONFIG, _has_reparse_point, clear_cache, clear_logs, ensure_app_dirs, ensure_glossary_file, load_config, log_files_to_clear, save_audio_devices, save_config
-from realtime_audio_translator.diagnostics import DiagnosticIssue, collect_diagnostics
+from realtime_audio_translator.diagnostics import DiagnosticIssue, collect_diagnostics, offline_translation_ready
 from realtime_audio_translator.gui import LANGUAGE_CHOICES, PERFORMANCE_CHOICES, PROVIDER_CHOICES, TARGET_LANGUAGE_CHOICES, TTS_PROVIDER_CHOICES, TranslatorApp, diagnostic_action_label, diagnostic_actions, first_run_setup_action, first_run_wizard_needed, language_lock_value, latency_seconds_value, main_status_summary, mode_notice, overlay_clipboard_text, overlay_font_size_value, overlay_hold_seconds_value, overlay_opacity_value, overlay_visibility_action, performance_segment_seconds, setup_guide_actions, status_message_is_error, subtitle_updates_allowed, swap_language_values, troubleshooting_action, visible_button_texts, visible_setting_keys
 from realtime_audio_translator.models import cuda_hardware_from_check_output, list_models, model_available, model_install_message, models_dir, recommend_model
 from tests.helpers import write_model
@@ -47,6 +48,7 @@ class DiagnosticsTests(unittest.TestCase):
             config = DEFAULT_CONFIG.copy()
             config["runtime_dir"] = str(root / "runtime")
             config["model"] = "missing-model"
+            config["device"] = "cuda"
             config["provider"] = "google"
             feedback_device = device_identity({
                 "index": 1,
@@ -74,6 +76,43 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("匯入已解壓 runtime", runtime_issue.fix)
         self.assertTrue(all(isinstance(issue.title, str) for issue in issues))
         self.assertTrue(all(issue.action for issue in issues))
+
+    def test_missing_runtime_is_optional_for_cpu_but_damaged_runtime_is_an_error(self):
+        for device in ("cpu", "auto"):
+            with tempfile.TemporaryDirectory() as tmp:
+                runtime = Path(tmp) / "runtime"
+                config = DEFAULT_CONFIG | {"runtime_dir": str(runtime), "device": device}
+                with patch("realtime_audio_translator.diagnostics.resident_model_available", return_value=True):
+                    missing = {issue.code: issue.severity for issue in collect_diagnostics(config, Path(tmp))}
+                    runtime.mkdir()
+                    (runtime / "changed.dll").write_text("x", encoding="utf-8")
+                    damaged = {issue.code: issue.severity for issue in collect_diagnostics(config, Path(tmp))}
+                    (runtime / "changed.dll").unlink()
+                with patch("realtime_audio_translator.diagnostics.resident_model_available", return_value=False):
+                    required = {issue.code: issue for issue in collect_diagnostics(config, Path(tmp))}
+            self.assertEqual(missing.get("runtime_optional"), "info")
+            self.assertNotIn("runtime_missing", missing)
+            self.assertEqual(damaged.get("runtime_corrupt"), "error")
+            self.assertNotIn("runtime_optional", damaged)
+            self.assertIn("CPU", required["runtime_missing"].title)
+
+    def test_url_notice_is_hidden_when_offline_models_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = DEFAULT_CONFIG | {"runtime_dir": str(Path(tmp) / "runtime"), "provider": "local", "local_translate_url": ""}
+            for available, expected in ((True, False), (False, True)):
+                registry = Mock(return_value=Mock(available=Mock(return_value=available)))
+                with patch("realtime_audio_translator.diagnostics.OfflineTranslationRegistry", registry):
+                    codes = {issue.code for issue in collect_diagnostics(config, Path(tmp))}
+                self.assertEqual("local_translate_url_missing" in codes, expected)
+                self.assertEqual("offline_translation_model_missing" in codes, expected)
+
+    def test_offline_translation_check_covers_enabled_directions(self):
+        for changes, expected in (({}, {("zh", "en"), ("en", "zh")}), ({"speaker_enabled": False}, {("zh", "en")}), ({"microphone_enabled": False}, {("en", "zh")}), ({"source_language": "auto"}, {("auto", "en")})):
+            config = DEFAULT_CONFIG | {"source_language": "zh", "target_language": "en"} | changes
+            with patch("realtime_audio_translator.diagnostics.OfflineTranslationRegistry") as registry:
+                registry.return_value.available.return_value = True
+                self.assertTrue(offline_translation_ready(config))
+            self.assertEqual({call.args for call in registry.return_value.available.call_args_list}, expected)
 
     def test_diagnostics_report_recent_error(self):
         with tempfile.TemporaryDirectory() as tmp:

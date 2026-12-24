@@ -154,7 +154,7 @@ class TranslationCacheTests(unittest.TestCase):
 
                 translator = Translator(config)
                 translator.http.session.post = lambda *args, **kwargs: calls.append((args, kwargs)) or Response()
-                translator.translate("push", "en", "zh-TW")
+                translator.translate("push now", "en", "zh-TW")
         finally:
             if original_key is None:
                 os.environ.pop("OPENAI_API_KEY", None)
@@ -422,7 +422,7 @@ class TranslationCacheTests(unittest.TestCase):
             config["translation_cache_path"] = str(Path(tmp) / "translation_cache.db")
 
             with patch("realtime_audio_translator.providers.translate_offline", return_value="Push mid lane near Dragon Pit"):
-                translated = Translator(config).translate("Push mid lane near Dragon Pit", "en", "zh-TW")
+                translated = Translator(config).translate("push mid", "en", "zh-TW")
 
         self.assertEqual(translated.text, "Push 中路 near 龍坑")
 
@@ -437,7 +437,7 @@ class TranslationCacheTests(unittest.TestCase):
             config["translation_cache_path"] = str(Path(tmp) / "translation_cache.db")
 
             with patch("realtime_audio_translator.providers.translate_offline", return_value="Dragon Pit"):
-                translated = Translator(config).translate("Dragon Pit", "en", "zh-TW")
+                translated = Translator(config).translate("go there", "en", "zh-TW")
 
         self.assertEqual(translated.text, "龍坑")
 
@@ -452,7 +452,7 @@ class TranslationCacheTests(unittest.TestCase):
             config["translation_cache_path"] = str(Path(tmp) / "translation_cache.db")
 
             with patch("realtime_audio_translator.providers.translate_offline", return_value="Dragon Pit"):
-                translated = Translator(config).translate("Dragon Pit", "en", "zh-TW")
+                translated = Translator(config).translate("go there", "en", "zh-TW")
 
         self.assertEqual(translated.text, "龍坑")
 
@@ -468,8 +468,8 @@ class TranslationCacheTests(unittest.TestCase):
             translator = Translator(config)
 
             with patch("realtime_audio_translator.providers.translate_offline", return_value="Dragon Pit"):
-                self.assertEqual(translator.translate("Dragon Pit", "en", "zh-TW").text, "龍坑")
-                self.assertEqual(translator.translate("Dragon Pit", "en", "zh-TW").text, "龍坑")
+                self.assertEqual(translator.translate("go there", "en", "zh-TW").text, "龍坑")
+                self.assertEqual(translator.translate("go there", "en", "zh-TW").text, "龍坑")
 
     def test_translator_ignores_invalid_glossary_json(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -485,6 +485,33 @@ class TranslationCacheTests(unittest.TestCase):
                 translated = Translator(config).translate("Dragon Pit", "en", "zh-TW")
 
         self.assertEqual(translated.text, "translated")
+
+    def test_exact_glossary_source_skips_every_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            glossary = Path(tmp) / "glossary.json"
+            glossary.write_text(json.dumps({"see you": "回頭見", "um": ""}), encoding="utf-8")
+            for provider in ("local", "google", "openai"):
+                translator = Translator(DEFAULT_CONFIG | {"provider": provider, "glossary_path": str(glossary), "translation_cache_path": ""})
+                with self.subTest(provider=provider), patch.object(translator, f"_{provider}_translate", return_value="嗯") as backend:
+                    self.assertEqual(translator.translate(" see you ", "en", "zh").text, "回頭見")
+                    backend.assert_not_called()
+                    self.assertEqual(translator.translate("um", "en", "zh").text, "嗯")
+                    backend.assert_called_once()
+
+    def test_glossary_respects_word_boundaries_and_replaces_once(self):
+        translator = Translator(DEFAULT_CONFIG.copy())
+        glossary = {"art": "藝術", "cat": "dog", "dog": "狗", "中路": "mid"}
+
+        self.assertEqual(translator._apply_glossary("party art, cat dog 去art展 走中路吧", glossary), "party 藝術, dog 狗 去藝術展 走mid吧")
+
+    def test_context_is_fingerprinted_only_for_short_utterances(self):
+        translator = Translator(DEFAULT_CONFIG | {"provider": "openai"})
+        texts = ("yes", "好", "we should meet at the north gate tomorrow", "我們明天早上在北邊的門口集合")
+        before = [translator._request_fingerprint(text, "auto", "zh") for text in texts]
+        translator.context.append(("hold", "堅守"))
+        changed = [translator._request_fingerprint(text, "auto", "zh") != old for text, old in zip(texts, before)]
+
+        self.assertEqual(changed, [True, True, False, False])
 
 
 if __name__ == "__main__":

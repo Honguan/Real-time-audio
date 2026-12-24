@@ -1,26 +1,33 @@
+import logging
 import queue
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from .asr import AudioTranscriber
-from .audio import AudioSegment, DeviceResolutionError, SegmentWorker, WorkerHealth, discard_audio_segment, find_device, same_device_identity, segmentation_policy, virtual_mic_recaptures_tts
+from .audio import AudioSegment, DeviceResolutionError, SegmentWorker, WorkerHealth, discard_audio_segment, find_device, list_audio_devices, same_device_identity, segmentation_policy, virtual_mic_recaptures_tts
 from .ai_confidence import build_quality_snapshot, format_quality_status
+from .chinese import to_traditional
 from .config import APP_DIR, DEFAULT_CONFIG, STATE_KEYS, TARGET_LANGUAGE_CHOICES, save_config_state, validate_language_pair
 from .logbook import ConversationLog
 from .localization import translate, translate_known
 from .models import models_dir
-from .offline_translation import OfflineTranslationRegistry
+from .offline_translation import OfflineTranslationRegistry, language_code
 from .performance import FIRST_SUBTITLE_P50, FIRST_SUBTITLE_P95, FIRST_SUBTITLE_P99, LatencyWindow
-from .providers import HttpClient, TextToSpeech, Translator
-from .tts import play_linear16
+from .providers import HttpClient, TextToSpeech, TranslationResult, Translator
+from .tts import LocalVoiceUnavailable, play_linear16
 
 
 # Spoken text stays in memory for "fix last translation"; it is never written to state.json.
 MEMORY_ONLY_STATE_KEYS = frozenset({"last_source_text", "last_translated_text"})
+
+TTS_QUEUE_SIZE = 3
+# Captured sound this long after translated speech still counts as its echo.
+ECHO_TAIL_SECONDS = 0.3
 
 OverlayCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
@@ -74,6 +81,28 @@ def audio_devices_overlap(left: str, right: str) -> bool:
     return same_device_identity(left, right)
 
 
+def same_physical_output(left: int, right: int) -> bool:
+    """Compare two output indexes, also across host APIs, which list the same endpoint separately."""
+    outputs = [device for device in list_audio_devices() if device["output_channels"] > 0]
+
+    def endpoint(index: int) -> dict | None:
+        device = next((item for item in outputs if item["index"] == index), None)
+        if device and device["hostapi"] in {"MME", "Windows DirectSound"}:
+            # The first entry of these host APIs is an alias of the system default output.
+            if device is next(item for item in outputs if item["hostapi"] == device["hostapi"]):
+                default = find_device("", want_output=True)
+                return next((item for item in outputs if item["index"] == default), None)
+        return device
+
+    first, second = endpoint(left), endpoint(right)
+    if first is None or second is None:
+        return left == right
+    if first["hostapi"] == second["hostapi"]:
+        return first["index"] == second["index"]
+    # MME cuts names to 31 characters.
+    return first["name"].startswith(second["name"]) or second["name"].startswith(first["name"])
+
+
 def safe_target_language(language: str, fallback: str) -> str:
     return language if language in TARGET_LANGUAGE_CHOICES else fallback
 
@@ -81,11 +110,14 @@ def safe_target_language(language: str, fallback: str) -> str:
 def trim_transcript_overlap(previous: str, current: str) -> str:
     if not previous or not current:
         return current
-    use_words = " " in previous or " " in current
+    use_words = " " in previous or " " in current or (previous + current).isascii()
     left = previous.split() if use_words else list(previous)
     right = current.split() if use_words else list(current)
     for count in range(min(len(left), len(right)), 0, -1):
         if [part.casefold() for part in left[-count:]] == [part.casefold() for part in right[:count]]:
+            # One CJK character or one short word can repeat by chance.
+            if count < 2 and not (use_words and len(right[0]) >= 5):
+                return current
             remainder = right[count:]
             return " ".join(remainder) if use_words else "".join(remainder)
     return current
@@ -102,6 +134,7 @@ class RealtimeEngine:
         self.stop_pending = False
         self._closed = False
         self.paused = False
+        self._resumed_perf = 0.0
         self.virtual_mic_muted = bool(config.get("start_virtual_mic_muted", False))
         self.speaker_translation_muted = False
         self._session: str | None = None
@@ -119,6 +152,12 @@ class RealtimeEngine:
         if self.virtual_mic_muted:
             self._virtual_mic_cancel.set()
         self._tts_queues: dict[str, queue.Queue] = {}
+        self._dropped_tts: dict[str, int] = {}
+        self._missing_voice_languages: set[str] = set()
+        self._speaker_capture_device: int | None = None
+        # [start, end] perf_counter spans of speech played into the captured output; end is None while playing.
+        self._echo_windows: deque[list] = deque(maxlen=32)
+        self._echo_reported = False
         self._latencies = LatencyWindow()
         self._subtitle_latencies = LatencyWindow()
         self.threads: list[threading.Thread] = []
@@ -152,6 +191,11 @@ class RealtimeEngine:
                 self._speaker_translation_cancel.set()
             with self._tts_queue_lock:
                 self._tts_queues = {}
+                self._dropped_tts = {}
+            self._missing_voice_languages = set()
+            self._speaker_capture_device = None
+            self._echo_windows.clear()
+            self._echo_reported = False
             self.running = True
         try:
             validate_language_pair(self.config)
@@ -194,9 +238,15 @@ class RealtimeEngine:
                 message = self._t("找不到 runtime：{missing}", missing=message.removeprefix("Runtime missing: "))
             self.status(message)
             return
-        if not self._session_active(session):
-            return
-        self.transcriber = transcriber
+        with self._lifecycle_lock:
+            if not self._session_active(session):
+                return
+            self.transcriber = transcriber
+        fallback_reason = getattr(transcriber, "fallback_reason", "")
+        if self.config["device"] == "auto" and getattr(transcriber, "active_device", "") == "cpu":
+            fallback_reason = ""
+        if fallback_reason:
+            logging.getLogger(__name__).warning("Speech recognition runs in slow compatibility mode: %s", fallback_reason)
         self.config["last_model_load_seconds"] = time.perf_counter() - model_load_started
         self.config["last_asr_failed"] = False
         self._save_state({"last_asr_failed", "last_model_load_seconds"})
@@ -230,7 +280,8 @@ class RealtimeEngine:
         if any(started) and self.running:
             if self._session_active(session):
                 separator = "; " if self.config.get("app_language") == "en" else "；"
-                self._publish_capture_status(session, separator + separator.join(skips) if skips else "")
+                notices = skips + ([self._t("辨識以相容模式執行，速度較慢：{reason}", reason=fallback_reason)] if fallback_reason else [])
+                self._publish_capture_status(session, "".join(separator + notice for notice in notices))
         elif self._session == session:
             self.running = False
             if not self._cancel.is_set():
@@ -260,14 +311,12 @@ class RealtimeEngine:
                 thread.join(max(0.0, deadline - time.monotonic()))
         alive = [thread for thread in threads if thread.is_alive()]
         pending_logs = [log for log in logs if not log.close(max(0.0, deadline - time.monotonic()))]
-        try:
-            self._flush_state()
-        except (OSError, ValueError):
-            pass  # Metrics are diagnostics only; a failed final write must not block stopping.
+        self._flush_state()
         with self._lifecycle_lock:
             self._retain_pending_logs(pending_logs)
             self.threads = [thread for thread in self.threads if thread not in threads or thread in alive]
             if not alive:
+                self.transcriber = None
                 self.workers = [worker for worker in self.workers if worker not in workers]
         pending = len(alive) + (not callback_stopped) + len(pending_logs)
         self.stop_pending = bool(pending)
@@ -278,7 +327,12 @@ class RealtimeEngine:
         return message
 
     def set_paused(self, paused: bool) -> None:
-        self.paused = paused
+        with self._lifecycle_lock:
+            if self.paused and not paused:
+                self._resumed_perf = time.perf_counter()
+            self.paused = paused
+            self._virtual_mic_cancel = self._set_output_muted("me", paused or self.virtual_mic_muted, self._virtual_mic_cancel)
+            self._speaker_translation_cancel = self._set_output_muted("speaker", paused or self.speaker_translation_muted, self._speaker_translation_cancel)
         self.status(self._t("已暫停") if paused else self._capture_status(self._t("執行中")))
 
     def set_virtual_mic_muted(self, muted: bool) -> None:
@@ -339,6 +393,8 @@ class RealtimeEngine:
             if not self._session_active(session):
                 return False
             self.workers.append(worker)
+            if direction == "speaker":
+                self._speaker_capture_device = device
             with self._health_lock:
                 self._active_directions.add(direction)
             self.threads.extend([capture_thread, process_thread])
@@ -377,6 +433,30 @@ class RealtimeEngine:
 
     def _session_active(self, session: str | None) -> bool:
         return session is None or (self.running and session == self._session and not self._cancel.is_set())
+
+    def _segment_stale(self, timing: dict) -> bool:
+        """Whether a segment falls in a pause or began before the last resume."""
+        began = timing.get("_capture_started_perf", timing.get("_dequeued_perf", float("inf")))
+        return self.paused or began < self._resumed_perf
+
+    def _open_echo_window(self, tts_device: str) -> list | None:
+        """Record playback start when the output is the one speaker capture records."""
+        if self._speaker_capture_device is None:
+            return None
+        try:
+            if not same_physical_output(find_device(tts_device, want_output=True), self._speaker_capture_device):
+                return None
+        except (DeviceResolutionError, OSError):
+            return None
+        window = [time.perf_counter(), None]
+        self._echo_windows.append(window)
+        return window
+
+    def _overlaps_playback(self, timing: dict) -> bool:
+        started, completed = timing.get("_capture_started_perf"), timing.get("_capture_completed_perf")
+        if started is None or completed is None:
+            return False
+        return any(begin < completed and (end is None or started < end + ECHO_TAIL_SECONDS) for begin, end in list(self._echo_windows))
 
     def _pipeline(self, direction: str) -> PipelineContext:
         if direction not in self.pipelines:
@@ -478,7 +558,9 @@ class RealtimeEngine:
                 callback(*args)
 
     def _process_segments(self, direction: str, worker: SegmentWorker, session: str | None = None) -> None:
-        assert self.transcriber is not None
+        transcriber = self.transcriber
+        if transcriber is None:
+            return
         pipeline = self._pipeline(direction)
         config = pipeline.config
         translator = pipeline.translator
@@ -504,6 +586,16 @@ class RealtimeEngine:
                 dequeued_perf = time.perf_counter()
                 timing = worker.take_timing(wav) if hasattr(worker, "take_timing") else {}
                 timing["dequeued_at"] = time.time()
+                timing["_dequeued_perf"] = dequeued_perf
+                if self._segment_stale(timing):
+                    metrics["_last_asr_text"] = ""
+                    continue
+                if direction == "speaker" and self._overlaps_playback(timing):
+                    metrics["_last_asr_text"] = ""
+                    if not self._echo_reported:
+                        self._echo_reported = True
+                        self._publish(session, self.status, self._t("翻譯語音和喇叭擷取使用同一個輸出；播放期間的喇叭聲音會略過，建議改用不同的輸出裝置"))
+                    continue
                 previous_dropped = metrics.get("last_dropped_segments", 0)
                 queue_depth = worker.queue.qsize()
                 dropped_segments = getattr(worker, "dropped_segments", 0)
@@ -530,10 +622,13 @@ class RealtimeEngine:
                 vad_latency = timing.get("_vad_seconds", 0.0)
                 asr_started = time.perf_counter()
                 timing["asr_started_at"] = time.time()
-                transcription = self.transcriber.transcribe(wav, source)
+                transcription = transcriber.transcribe(wav, source)
                 timing["asr_completed_at"] = time.time()
                 if not self._session_active(session):
                     return
+                if self._segment_stale(timing):
+                    metrics["_last_asr_text"] = ""
+                    continue
                 raw_text = transcription.text
                 text = trim_transcript_overlap(metrics.get("_last_asr_text", ""), raw_text) if timing.get("overlap_seconds", 0) else raw_text
                 metrics["_last_asr_text"] = raw_text
@@ -566,10 +661,15 @@ class RealtimeEngine:
                 translation_latency = None
                 tts_latency = None
                 translation_failed = False
+                spoken_language = detected_source or (source if source != "auto" else "")
+                same_language = bool(spoken_language) and language_code(spoken_language) == language_code(target)
                 try:
                     translation_started = time.perf_counter()
                     timing["translation_started_at"] = time.time()
-                    translation = translator.translate(text, source_for_output, target)
+                    if same_language:
+                        translation = TranslationResult(to_traditional(text) if language_code(target) == "zh" else text)
+                    else:
+                        translation = translator.translate(text, source_for_output, target)
                     timing["translation_completed_at"] = time.time()
                     if not self._session_active(session):
                         return
@@ -589,6 +689,9 @@ class RealtimeEngine:
                     translated = ""
                     translation_failed = True
                     self._publish(session, self.status, self._t("{source}：翻譯失敗：{error}", source=direction_label(direction, self.config.get("app_language", "zh-TW")), error=exc))
+                if self._segment_stale(timing):
+                    metrics["_last_asr_text"] = ""
+                    continue
                 metrics["last_translation_empty"] = not translation_failed and not bool(str(translated).strip())
                 state_keys.add("last_translation_empty")
                 if not translation_failed:
@@ -597,6 +700,9 @@ class RealtimeEngine:
                     state_keys.update({"last_source_text", "last_translated_text"})
                 if translation_failed:
                     overlay_text = f"{source_for_output}: {text}" if config.get("show_language_labels") else text
+                elif same_language:
+                    show_text = config.get("show_original_text") or config.get("show_translated_text", True)
+                    overlay_text = overlay_text_from_config("", translated, source_for_output, target, {**config, "show_original_text": False, "show_translated_text": show_text})
                 else:
                     overlay_text = overlay_text_from_config(text, translated, source_for_output, target, config)
                 if direction == "speaker":
@@ -615,9 +721,9 @@ class RealtimeEngine:
                 subtitle_metrics = {"last_first_subtitle_latency_seconds": subtitle_latency, **subtitle_percentiles}
                 metrics.update(subtitle_metrics)
                 state_keys.update(subtitle_metrics)
-                if direction == "speaker" and config.get("tts_enabled", True) and config.get("speaker_tts_enabled", False) and not self.speaker_translation_muted and translated and not translation_failed:
+                if direction == "speaker" and config.get("tts_enabled", True) and config.get("speaker_tts_enabled", False) and not self.speaker_translation_muted and translated and not translation_failed and not same_language:
                     self._enqueue_tts(direction, translated, target, config.get("speaker_tts_output_device", ""), session, timing)
-                elif direction != "speaker" and config.get("tts_enabled", True) and config.get("virtual_mic_enabled", False) and not self.virtual_mic_muted and translated and not translation_failed:
+                elif direction != "speaker" and config.get("tts_enabled", True) and config.get("virtual_mic_enabled", False) and not self.virtual_mic_muted and translated and not translation_failed and not same_language:
                     self._enqueue_tts(direction, translated, target, config.get("tts_output_device", ""), session, timing)
                 if not self._session_active(session):
                     return
@@ -692,7 +798,7 @@ class RealtimeEngine:
 
     def _enqueue_tts(self, direction: str, translated: str, target: str, tts_device: str, session: str | None, timing: dict) -> None:
         if session is None:
-            if self._output_muted(direction):
+            if self._output_muted(direction) or self._segment_stale(timing):
                 return
             cancel_event = self._speaker_translation_cancel if direction == "speaker" else self._virtual_mic_cancel
             self._speak_translation(direction, translated, target, tts_device, session, timing, cancel_event)
@@ -701,28 +807,32 @@ class RealtimeEngine:
             key = f"device:{find_device(tts_device, want_output=True)}"
         except (DeviceResolutionError, OSError):
             key = f"unresolved:{tts_device}"
+        evicted = None
         with self._lifecycle_lock:
-            if not self._session_active(session) or self._output_muted(direction):
+            if not self._session_active(session) or self._output_muted(direction) or self._segment_stale(timing):
                 return
             cancel_event = self._speaker_translation_cancel if direction == "speaker" else self._virtual_mic_cancel
             task = TtsTask(direction, translated, target, tts_device, session, dict(timing), cancel_event)
             with self._tts_queue_lock:
                 tasks = self._tts_queues.get(key)
                 if tasks is None:
-                    tasks = queue.Queue(maxsize=1)
+                    tasks = queue.Queue(maxsize=TTS_QUEUE_SIZE)
                     self._tts_queues[key] = tasks
                     thread = threading.Thread(target=self._run_tts_queue, args=(tasks, session), daemon=True)
                     self.threads.append(thread)
                     thread.start()
                 if tasks.full():
                     try:
-                        tasks.get_nowait()
+                        evicted = tasks.get_nowait().direction
                         tasks.task_done()
+                        dropped = self._dropped_tts[evicted] = self._dropped_tts.get(evicted, 0) + 1
                     except queue.Empty:
                         pass
                 tasks.put_nowait(task)
                 depth = sum(items.qsize() for items in self._tts_queues.values())
         self._record_metrics(direction, {"last_tts_queue_depth": depth}, {"last_tts_queue_depth"})
+        if evicted is not None:
+            self._publish(session, self.status, self._t("{source}：語音播放落後，已略過 {dropped} 句", source=direction_label(evicted, self.config.get("app_language", "zh-TW")), dropped=dropped))
 
     def _run_tts_queue(self, tasks: queue.Queue, session: str) -> None:
         while self._session_active(session):
@@ -767,6 +877,8 @@ class RealtimeEngine:
             self._dirty_state_keys.add("last_tts_queue_depth")
 
     def _speak_translation(self, direction: str, translated: str, target: str, tts_device: str, session: str | None, timing: dict, cancel_event: threading.Event) -> float | None:
+        if target in self._missing_voice_languages and self._pipeline(direction).config.get("tts_provider") == "local":
+            return None
         tts_started = time.perf_counter()
         synthesis_seconds = 0.0
         playback_seconds = 0.0
@@ -775,18 +887,22 @@ class RealtimeEngine:
         tts = pipeline.tts
         if hasattr(tts, "http"):
             tts.http.cancel_event = cancel_event
+        echo_window = None
         try:
             if config.get("tts_provider") == "local":
                 local_started = time.perf_counter()
                 local_started_at = time.time()
+                echo_window = self._open_echo_window(tts_device)
                 if session is None:
-                    local_timing = tts.speak_local(translated, tts_device)
+                    local_timing = tts.speak_local(translated, tts_device, target_language=target)
                 else:
-                    local_timing = tts.speak_local(translated, tts_device, cancel_event)
+                    local_timing = tts.speak_local(translated, tts_device, cancel_event, target_language=target)
                 if isinstance(local_timing, dict):
                     timing.update({key: value for key, value in local_timing.items() if key.endswith("_at")})
                     synthesis_seconds = float(local_timing.get("last_tts_synthesis_seconds", 0.0))
                     playback_seconds = float(local_timing.get("last_tts_playback_seconds", 0.0))
+                    if echo_window and playback_seconds:
+                        echo_window[0] = max(echo_window[0], time.perf_counter() - playback_seconds)
                 else:
                     timing.update({"tts_synthesis_started_at": local_started_at, "tts_synthesis_completed_at": local_started_at, "tts_playback_started_at": local_started_at, "tts_playback_completed_at": time.time()})
                     playback_seconds = time.perf_counter() - local_started
@@ -800,6 +916,7 @@ class RealtimeEngine:
                 timing["tts_synthesis_completed_at"] = time.time()
                 if not self._session_active(session):
                     return None
+                echo_window = self._open_echo_window(tts_device)
                 playback_started = time.perf_counter()
                 timing["tts_playback_started_at"] = time.time()
                 play_linear16(audio, tts_device, volume=config["tts_volume"]) if session is None else play_linear16(audio, tts_device, cancel_event=cancel_event, volume=config["tts_volume"])
@@ -815,6 +932,7 @@ class RealtimeEngine:
                 timing["tts_synthesis_completed_at"] = time.time()
                 if not self._session_active(session):
                     return None
+                echo_window = self._open_echo_window(tts_device)
                 playback_started = time.perf_counter()
                 timing["tts_playback_started_at"] = time.time()
                 play_linear16(audio, tts_device, volume=config["tts_volume"]) if session is None else play_linear16(audio, tts_device, cancel_event=cancel_event, volume=config["tts_volume"])
@@ -823,6 +941,12 @@ class RealtimeEngine:
             if not self._session_active(session):
                 return None
             tts_failed = False
+        except LocalVoiceUnavailable:
+            if not self._session_active(session):
+                return None
+            tts_failed = True
+            self._missing_voice_languages.add(target)
+            self._publish(session, self.status, self._t("{source}：未安裝 {target} 的 Windows 語音，已略過播放；請在 Windows 設定新增該語言的語音，或改用其他 TTS 服務", source=direction_label(direction, self.config.get("app_language", "zh-TW")), target=target))
         except Exception as exc:
             if not self._session_active(session):
                 return None
@@ -834,6 +958,9 @@ class RealtimeEngine:
             tts_failed = True
             self._record_provider_error(direction, exc)
             self._publish(session, self.status, self._t("{source}：TTS 失敗：{error}", source=direction_label(direction, self.config.get("app_language", "zh-TW")), error=exc))
+        finally:
+            if echo_window:
+                echo_window[1] = time.perf_counter()
         tts_metrics = {
             "last_tts_failed": tts_failed,
             "last_tts_latency_seconds": time.perf_counter() - tts_started,
@@ -896,9 +1023,20 @@ class RealtimeEngine:
                 keys = self._dirty_state_keys - MEMORY_ONLY_STATE_KEYS
                 self._dirty_state_keys = set()
                 snapshot = dict(self.config)
-            if keys and self.state_root is not None:
-                save_config_state(self.state_root, snapshot, keys)
+            if keys and not self._write_state(snapshot, keys):
+                with self._metrics_lock:
+                    self._dirty_state_keys.update(keys)
 
     def _save_state(self, keys: set[str], include_memory_only: bool = False) -> None:
-        if self.state_root is not None:
-            save_config_state(self.state_root, self.config, keys if include_memory_only else keys - MEMORY_ONLY_STATE_KEYS)
+        self._write_state(self.config, keys if include_memory_only else keys - MEMORY_ONLY_STATE_KEYS)
+
+    def _write_state(self, config: dict, keys: set[str]) -> bool:
+        """Save diagnostic state; a failure is logged and never raised."""
+        if self.state_root is None:
+            return True
+        try:
+            save_config_state(self.state_root, config, keys)
+        except (OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Could not save diagnostic state: %s", exc)
+            return False
+        return True

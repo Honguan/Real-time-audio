@@ -1,15 +1,16 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .ai_auto_tuner import recommend_tuning
+from .asr import resident_model_available
 from .audio import find_device, same_device_identity, virtual_mic_recaptures_tts
 from .config import APP_DIR
 from .localization import diagnostic_fields
 from .models import MODEL_INVALID, MODEL_MISSING, MODEL_READY, model_status, models_dir
-from .offline_translation import translation_model_available, translation_models_dir
+from .offline_translation import OfflineTranslationRegistry, translation_models_dir
 from .performance import ASR_BUDGET_SECONDS, ASR_LATENCY, END_TO_END_P95, END_TO_END_P95_BUDGET_SECONDS, QUEUE_WAIT, QUEUE_WAIT_BUDGET_SECONDS, TRANSLATION_BUDGET_SECONDS, TRANSLATION_LATENCY, TTS_PLAYBACK, TTS_STAGE_BUDGET_SECONDS, TTS_SYNTHESIS, metric_value
-from .runtime import runtime_dir, runtime_status
+from .runtime import runtime_blocks_start, runtime_dir, runtime_status
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,20 @@ class DiagnosticIssue:
     detail: str
     fix: str
     action: str
+    # Placeholders for the English texts in localization.DIAGNOSTICS_ENGLISH.
+    values: dict = field(default_factory=dict, compare=False)
+
+
+def offline_translation_ready(config: dict, install: bool = False) -> bool:
+    """Whether offline models cover each direction the enabled captures translate; install unpacks added model files."""
+    source, target = str(config.get("source_language", "")), str(config.get("target_language", ""))
+    pairs = [(source, target)] if config.get("microphone_enabled", True) else []
+    if config.get("speaker_enabled", True) and source != "auto":
+        pairs.append((target, source))
+    if not pairs:
+        return True
+    registry = OfflineTranslationRegistry(config, install=install)
+    return all(registry.available(*pair) for pair in pairs)
 
 
 def _count(config: dict, key: str) -> int:
@@ -58,21 +73,43 @@ def _model_state(config: dict, repo_root: Path) -> str:
 def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
     issues: list[DiagnosticIssue] = []
     status = runtime_status(runtime_dir(config), config.get("device", "auto"), config.get("compute_type", "auto"))
-    if not status["ready"]:
+    if status["corrupt"]:
+        issues.append(DiagnosticIssue(
+            "runtime_corrupt",
+            "error",
+            "runtime 未通過完整性驗證",
+            f"{status['path']} 的檔案不完整、遭變更，或不是由本程式匯入",
+            "使用「匯入已解壓 runtime」重新安裝；只用 CPU 時也可以刪除這個資料夾",
+            "open_runtime",
+            {"path": status["path"]},
+        ))
+    elif not status["ready"] and not runtime_blocks_start(status, resident_model_available()):
+        issues.append(DiagnosticIssue(
+            "runtime_optional",
+            "info",
+            "未安裝加速用 runtime",
+            "語音辨識已內建於程式，用 CPU 不需要 runtime；NVIDIA 顯示卡要靠 runtime 內的 CUDA 元件才能加速",
+            "沒有 NVIDIA 顯示卡可略過；有的話請從 Faster-Whisper-XXL 上游下載 runtime 與 CUDA DLL，再用「匯入已解壓 runtime」安裝",
+            "open_runtime",
+        ))
+    elif not status["ready"]:
+        cuda = status["device"] == "cuda"
         probe = f"；CUDA probe：{status['cuda_probe_output']}" if "CUDA --checkcuda probe" in status["missing"] else ""
         issues.append(DiagnosticIssue(
             "runtime_missing",
             "error",
-            f"找不到可供 {status['device'].upper()} 使用的語音辨識 runtime",
+            f"找不到可供 {'CUDA' if cuda else 'CPU'} 使用的語音辨識 runtime",
             f"缺少：{', '.join(status['missing'])}{probe}",
             "從 Faster-Whisper-XXL 上游下載 Windows runtime"
-            + (" 與 CUDA DLL" if status["device"] == "cuda" else "")
-            + "，解壓後使用「匯入已解壓 runtime」安裝",
+            + (" 與 CUDA DLL" if cuda else "")
+            + "，解壓後使用「匯入已解壓 runtime」安裝"
+            + ("；沒有 NVIDIA 顯示卡時，請把「ASR 裝置」改成 cpu 或 auto" if cuda else ""),
             "open_runtime",
+            {"variant": "cuda" if cuda else "cpu", "missing": status["missing"], "probe": f"; CUDA probe: {status['cuda_probe_output']}" if probe else ""},
         ))
     if status["cpu_ready"]:
         cuda_detail = "可用" if status["cuda_ready"] else f"不可用（{', '.join(status['cuda_missing'])}）"
-        issues.append(DiagnosticIssue("runtime_capabilities", "info", "runtime 執行能力", f"CPU：可用；CUDA：{cuda_detail}", "依需要選擇 ASR 裝置；CUDA 不可用時可使用 CPU", "optimize_settings"))
+        issues.append(DiagnosticIssue("runtime_capabilities", "info", "runtime 執行能力", f"CPU：可用；CUDA：{cuda_detail}", "依需要選擇 ASR 裝置；CUDA 不可用時可使用 CPU", "optimize_settings", {"cuda": "available" if status["cuda_ready"] else f"unavailable ({', '.join(status['cuda_missing'])})"}))
     model_state = _model_state(config, repo_root)
     if model_state == MODEL_MISSING:
         issues.append(DiagnosticIssue(
@@ -82,6 +119,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
             f"目前模型：{config.get('model', '')}",
             "按「下載模型」，或把模型 zip 解壓到 models 資料夾",
             "download_model",
+            {"model": config.get("model", "")},
         ))
     elif model_state == MODEL_INVALID:
         issues.append(DiagnosticIssue(
@@ -91,6 +129,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
             f"目前模型：{config.get('model', '')}",
             "刪除不完整模型後按「下載模型」重新下載，或重新解壓完整模型",
             "download_model",
+            {"model": config.get("model", "")},
         ))
     tts_overlaps_speaker = _devices_overlap(config.get("speaker_device", ""), config.get("tts_output_device", ""))
     speaker_tts_overlaps_speaker = config.get("speaker_tts_enabled", False) and _devices_overlap(config.get("speaker_device", ""), config.get("speaker_tts_output_device", ""))
@@ -136,6 +175,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
             "無法驗證虛擬音訊線的接收端點",
             "選擇與 TTS 輸出配對的虛擬音訊輸入端點",
             "audio_settings",
+            {"variant": "unset"},
         ))
     if virtual_input_device and _find_device_safe(virtual_input_device, want_output=False) is None:
         issues.append(DiagnosticIssue(
@@ -161,11 +201,11 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
         issues.append(DiagnosticIssue("microphone_device_missing", "warning", "找不到麥克風", "未選到可用輸入裝置", "選擇你的實體麥克風", "audio_settings"))
     cloud = [name for name in (config.get("provider"), config.get("tts_provider")) if name in ("openai", "google")]
     if "openai" in cloud and not os.environ.get("OPENAI_API_KEY"):
-        issues.append(DiagnosticIssue("cloud_credentials_missing", "error", "OpenAI API key 未設定", "OpenAI 翻譯服務需要 OPENAI_API_KEY", "設定環境變數 OPENAI_API_KEY，或改回本機翻譯服務", "api_settings"))
+        issues.append(DiagnosticIssue("cloud_credentials_missing", "error", "OpenAI API key 未設定", "OpenAI 翻譯服務需要 OPENAI_API_KEY", "設定環境變數 OPENAI_API_KEY，或改回本機翻譯服務", "api_settings", {"variant": "openai"}))
     if "google" in cloud and (not config.get("google_project_id") or not config.get("google_service_account_json")):
-        issues.append(DiagnosticIssue("cloud_credentials_missing", "error", "Google 憑證未設定", "Google 翻譯服務需要專案 ID 與服務帳戶 JSON", "填入 Google 專案 ID 與 JSON 路徑，或改回本機翻譯服務", "api_settings"))
+        issues.append(DiagnosticIssue("cloud_credentials_missing", "error", "Google 憑證未設定", "Google 翻譯服務需要專案 ID 與服務帳戶 JSON", "填入 Google 專案 ID 與 JSON 路徑，或改回本機翻譯服務", "api_settings", {"variant": "google"}))
     if config.get("provider") == "local" and not str(config.get("local_translate_url", "")).strip():
-        if not translation_model_available(config, config.get("source_language", ""), config.get("target_language", "")):
+        if not offline_translation_ready(config):
             issues.append(DiagnosticIssue(
                 "offline_translation_model_missing",
                 "warning",
@@ -173,15 +213,16 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
                 f"尚未在 {translation_models_dir(config)} 找到可用的 Argos 離線模型",
                 "按「下載離線翻譯模型」下載目前語言的雙向模型，或把 Release 模型 zip 解壓到 translation 資料夾",
                 "download_translation_models",
+                {"path": translation_models_dir(config)},
             ))
-        issues.append(DiagnosticIssue(
-            "local_translate_url_missing",
-            "info",
-            "本機翻譯 URL 未設定",
-            "未設定 URL 時會優先使用專案資料夾內的 Argos Translate 離線模型",
-            "下載離線翻譯模型，或啟動 LibreTranslate 後填入 http://127.0.0.1:5000/translate",
-            "local_translation",
-        ))
+            issues.append(DiagnosticIssue(
+                "local_translate_url_missing",
+                "info",
+                "本機翻譯 URL 未設定",
+                "未設定 URL 時會優先使用專案資料夾內的 Argos Translate 離線模型",
+                "下載離線翻譯模型，或啟動 LibreTranslate 後填入 http://127.0.0.1:5000/translate",
+                "local_translation",
+            ))
     if config.get("last_translation_empty"):
         issues.append(DiagnosticIssue(
             "translation_empty",
@@ -200,6 +241,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
             f"最近平均 log probability 為 {asr_model_score:.2f}；這是未校準模型分數，不是正確率",
             "模型分數僅供比較；請用實際字幕品質判斷是否調整模型或音訊",
             "audio_settings",
+            {"score": asr_model_score},
         ))
     elif config.get("last_source_text"):
         issues.append(DiagnosticIssue(
@@ -227,6 +269,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
             detail,
             "請依實際翻譯內容判斷品質；需要時可按「修正上次翻譯」加入術語",
             "local_translation",
+            {"score": quality_signal},
         ))
     if config.get("last_translation_heuristic_warning"):
         issues.append(DiagnosticIssue(
@@ -236,6 +279,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
             str(config["last_translation_heuristic_warning"]),
             "提示不是品質分數；請依實際翻譯內容判斷品質",
             "local_translation",
+            {"notice": str(config["last_translation_heuristic_warning"])},
         ))
     if config.get("last_tts_failed"):
         issues.append(DiagnosticIssue(
@@ -256,6 +300,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
             f"合成約 {tts_synthesis:.1f} 秒；播放約 {tts_playback:.1f} 秒",
             "合成慢時檢查 TTS 供應商；播放慢時檢查音訊輸出裝置",
             "audio_settings",
+            {"synthesis": tts_synthesis, "playback": tts_playback},
         ))
     if config.get("virtual_mic_enabled", False) and config.get("last_virtual_mic_failed"):
         issues.append(DiagnosticIssue(
@@ -267,13 +312,15 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
             "audio_settings",
         ))
     if config.get("last_asr_failed"):
+        cause = str(config.get("last_error") or "").strip()
         issues.append(DiagnosticIssue(
             "asr_runtime_failed",
             "error",
-            "faster-whisper-xxl 無法呼叫",
-            "最近一次啟動語音辨識失敗",
-            "確認 runtime 資料夾、faster-whisper-xxl.exe、CUDA12 DLL 與模型路徑",
+            "語音辨識無法啟動",
+            cause or "最近一次啟動語音辨識失敗",
+            "重新下載模型；使用 CUDA 時請確認 runtime 與 CUDA12 DLL 完整，或把「ASR 裝置」改成 cpu",
             "open_runtime",
+            {"cause": cause or "Speech recognition failed to load the last time a session started"},
         ))
     if config.get("last_ffmpeg_failed"):
         issues.append(DiagnosticIssue(
@@ -313,6 +360,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
                 f"最近偵測為 {detected}，模型分數 {language_model_score:.2f}；不視為校準後正確率",
                 "若字幕語言跳動，請把「來源語言」從 auto 改成固定語言。",
                 "language_settings",
+                {"language": config.get("last_detected_language") or "the current language", "score": language_model_score},
             ))
         elif config.get("last_detected_language") and language_model_score is None:
             issues.append(DiagnosticIssue(
@@ -322,20 +370,21 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
                 f"最近偵測為 {config['last_detected_language']}，但後端未提供模型分數",
                 "若字幕語言跳動，請把「來源語言」從 auto 改成固定語言。",
                 "language_settings",
+                {"language": config["last_detected_language"]},
             ))
     asr_latency = metric_value(config, ASR_LATENCY) or 0
     translation_latency = metric_value(config, TRANSLATION_LATENCY) or 0
     queue_wait = metric_value(config, QUEUE_WAIT) or 0
     p95_latency = metric_value(config, END_TO_END_P95) or 0
     if asr_latency > ASR_BUDGET_SECONDS:
-        issues.append(DiagnosticIssue("asr_latency_high", "warning", "ASR 推論過慢", f"最近一次 ASR 約 {asr_latency:.1f} 秒", "改用較小模型、GPU 或低延遲分段", "optimize_settings"))
+        issues.append(DiagnosticIssue("asr_latency_high", "warning", "ASR 推論過慢", f"最近一次 ASR 約 {asr_latency:.1f} 秒", "改用較小模型、GPU 或低延遲分段", "optimize_settings", {"seconds": asr_latency}))
     rate_limits = _count(config, "last_rate_limit_count")
     dropped_segments = _count(config, "last_dropped_segments")
     if translation_latency > TRANSLATION_BUDGET_SECONDS or rate_limits > 0:
         title = "翻譯網路或供應商過慢" if config.get("provider") in {"google", "openai"} else "本機翻譯過慢"
-        issues.append(DiagnosticIssue("translation_latency_high", "warning", title, f"最近一次翻譯約 {translation_latency:.1f} 秒；限流 {rate_limits} 次", "檢查網路、API 限流，或改用本機翻譯", "api_settings"))
+        issues.append(DiagnosticIssue("translation_latency_high", "warning", title, f"最近一次翻譯約 {translation_latency:.1f} 秒；限流 {rate_limits} 次", "檢查網路、API 限流，或改用本機翻譯", "api_settings", {"seconds": translation_latency, "limits": rate_limits}))
     if queue_wait > QUEUE_WAIT_BUDGET_SECONDS or dropped_segments > 0:
-        issues.append(DiagnosticIssue("audio_queue_backlog", "warning", "音訊佇列處理落後", f"等待約 {queue_wait:.1f} 秒；已略過 {dropped_segments} 段", "縮短分段、改用較快模型，或降低輸入負載", "optimize_settings"))
+        issues.append(DiagnosticIssue("audio_queue_backlog", "warning", "音訊佇列處理落後", f"等待約 {queue_wait:.1f} 秒；已略過 {dropped_segments} 段", "縮短分段、改用較快模型，或降低輸入負載", "optimize_settings", {"seconds": queue_wait, "dropped": dropped_segments}))
     if p95_latency > END_TO_END_P95_BUDGET_SECONDS:
         issues.append(DiagnosticIssue(
             "subtitle_latency_high",
@@ -344,6 +393,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
             f"端到端 p95 延遲約 {p95_latency:.1f} 秒",
             "按「自動優化」套用低延遲分段與 VAD 設定",
             "optimize_settings",
+            {"seconds": p95_latency},
         ))
     cuda_devices = config.get("last_cuda_devices")
     tuning_cuda_devices = 1
@@ -359,7 +409,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
             vram_gb = 0
         tuning_cuda_devices = cuda_devices
         tuning_vram_gb = vram_gb
-        if config.get("device") != "cpu" and cuda_devices < 1:
+        if config.get("device") == "cuda" and cuda_devices < 1:
             issues.append(DiagnosticIssue(
                 "gpu_unavailable",
                 "warning",
@@ -376,6 +426,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
                 f"最近一次 CUDA 檢查 VRAM 約 {vram_gb} GB",
                 "按「自動優化」改用 medium 模型",
                 "optimize_settings",
+                {"vram": vram_gb},
             ))
     if config.get("ai_auto_optimize", True):
         tuning = recommend_tuning(config, cuda_devices=tuning_cuda_devices, vram_gb=tuning_vram_gb)
@@ -387,6 +438,7 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
                 "；".join(item.title for item in tuning),
                 "按「自動優化」套用建議設定",
                 "optimize_settings",
+                {"items": [item.title for item in tuning]},
             ))
     last_error = str(config.get("last_error") or "").strip()
     if last_error:
@@ -397,7 +449,8 @@ def collect_diagnostics(config: dict, repo_root: Path) -> list[DiagnosticIssue]:
             last_error,
             "先依上方診斷項目處理；需要細節時開啟 app.log 查看最近事件",
             "open_logs",
+            {"error": last_error},
         ))
     if config.get("app_language") == "en":
-        issues = [DiagnosticIssue(issue.code, issue.severity, *diagnostic_fields("en", issue.code, issue.action, issue.title, issue.detail, issue.fix), issue.action) for issue in issues]
+        issues = [DiagnosticIssue(issue.code, issue.severity, *diagnostic_fields("en", issue.code, issue.title, issue.detail, issue.fix, issue.values), issue.action) for issue in issues]
     return issues

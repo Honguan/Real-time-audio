@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from realtime_audio_translator.config import DEFAULT_CONFIG, _has_reparse_point, clear_cache, clear_logs, ensure_app_dirs, ensure_glossary_file, load_config, log_files_to_clear, save_audio_devices, save_config
 from realtime_audio_translator.ai_orchestrator import plan_session
 from realtime_audio_translator.ai_auto_tuner import apply_tuning, format_tuning_preview, recommend_tuning
@@ -67,7 +68,8 @@ class AiTests(unittest.TestCase):
             config["device"] = "cuda"
             config["model"] = "large-v3-turbo"
 
-            decision = plan_session(config, root, cuda_devices=0, vram_gb=0)
+            with patch("realtime_audio_translator.diagnostics.resident_model_available", return_value=False):
+                decision = plan_session(config, root, cuda_devices=0, vram_gb=0)
 
         self.assertEqual(decision.config["scenario"], "game_voice")
         self.assertEqual(decision.config["performance_mode"], "low_latency")
@@ -105,6 +107,10 @@ class AiTests(unittest.TestCase):
         tuned = apply_tuning(config, recommend_tuning(config, cuda_devices=0, vram_gb=0))
         self.assertEqual(tuned["device"], "cpu")
         self.assertEqual(tuned["model"], "small")
+        config["device"] = "auto"
+        self.assertEqual(recommend_tuning(config, cuda_devices=0, vram_gb=0), [])
+        config["model"] = "large-v3-turbo"
+        self.assertEqual([item.changes for item in recommend_tuning(config, cuda_devices=0, vram_gb=0)], [{"model": "medium"}])
 
     def test_auto_tuner_does_not_persist_single_runtime_samples(self):
         config = DEFAULT_CONFIG.copy()

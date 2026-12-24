@@ -8,6 +8,15 @@ from pathlib import Path
 from .audio import find_device
 
 
+# Preferred Windows language IDs (hex) per target language; other regions of the same language are used last.
+SAPI_LANGUAGES = {"zh": "404;804", "en": "409", "ja": "411", "ko": "412"}
+MISSING_VOICE_EXIT_CODE = 3
+
+
+class LocalVoiceUnavailable(RuntimeError):
+    """No installed Windows voice speaks the requested language."""
+
+
 def play_linear16(audio: bytes, device_name: str = "", samplerate: int = 24000, cancel_event=None, volume: int = 100) -> None:
     import numpy as np
     import sounddevice as sd
@@ -58,13 +67,31 @@ foreach ($candidate in $voice.GetVoices()) {
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
-def speak_windows_sapi(text: str, device_name: str = "", rate: int = 0, volume: int = 100, voice_name: str = "", cancel_event=None) -> dict[str, float]:
+def speak_windows_sapi(text: str, device_name: str = "", rate: int = 0, volume: int = 100, voice_name: str = "", cancel_event=None, target_language: str = "") -> dict[str, float]:
     script = r"""
 $voice = New-Object -ComObject SAPI.SpVoice
 $voice.Rate = [int]$env:RAT_TTS_RATE
 $voice.Volume = [int]$env:RAT_TTS_VOLUME
 $voiceName = $env:RAT_TTS_VOICE
-if ($voiceName) {
+if ($env:RAT_TTS_LANGUAGES) {
+    $languages = $env:RAT_TTS_LANGUAGES -split ';'
+    $primary = [Convert]::ToInt32($languages[0], 16) -band 0x3FF
+    $selected = $null
+    $best = 0
+    foreach ($candidate in $voice.GetVoices()) {
+        foreach ($language in $candidate.GetAttribute('Language') -split ';') {
+            if (-not $language -or ([Convert]::ToInt32($language, 16) -band 0x3FF) -ne $primary) { continue }
+            $position = [Array]::IndexOf($languages, $language.TrimStart('0'))
+            $score = if ($voiceName -and $candidate.GetDescription() -like "*$voiceName*") { 100 } elseif ($position -ge 0) { 10 - $position } else { 1 }
+            if ($score -gt $best) {
+                $best = $score
+                $selected = $candidate
+            }
+        }
+    }
+    if ($null -eq $selected) { exit 3 }
+    $voice.Voice = $selected
+} elseif ($voiceName) {
     foreach ($candidate in $voice.GetVoices()) {
         if ($candidate.GetDescription() -like "*$voiceName*") {
             $voice.Voice = $candidate
@@ -91,25 +118,31 @@ if ($wavPath) {
         env["RAT_TTS_RATE"] = str(max(-10, min(10, int(rate))))
         env["RAT_TTS_VOLUME"] = str(max(0, min(100, int(volume))))
         env["RAT_TTS_VOICE"] = voice_name
+        env["RAT_TTS_LANGUAGES"] = SAPI_LANGUAGES.get(target_language.split("-")[0].lower(), "")
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]
         stage_started = time.perf_counter()
         stage_started_at = time.time()
-        if cancel_event is None:
-            subprocess.run(command, check=True, env=env, creationflags=creationflags)
-        else:
-            process = subprocess.Popen(command, env=env, creationflags=creationflags)
-            while process.poll() is None:
-                if cancel_event.wait(0.05):
-                    process.terminate()
-                    try:
-                        process.wait(1)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                    return {}
-            if process.returncode:
-                raise subprocess.CalledProcessError(process.returncode, command)
+        try:
+            if cancel_event is None:
+                subprocess.run(command, check=True, env=env, creationflags=creationflags)
+            else:
+                process = subprocess.Popen(command, env=env, creationflags=creationflags)
+                while process.poll() is None:
+                    if cancel_event.wait(0.05):
+                        process.terminate()
+                        try:
+                            process.wait(1)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                        return {}
+                if process.returncode:
+                    raise subprocess.CalledProcessError(process.returncode, command)
+        except subprocess.CalledProcessError as exc:
+            if env["RAT_TTS_LANGUAGES"] and exc.returncode == MISSING_VOICE_EXIT_CODE:
+                raise LocalVoiceUnavailable(target_language) from exc
+            raise
         if device_name:
             synthesis_completed_at = time.time()
             synthesis_seconds = time.perf_counter() - stage_started

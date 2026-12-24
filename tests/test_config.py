@@ -538,7 +538,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in (root / "logs").iterdir()), ["app.log", "conversations"])
             self.assertEqual((root / "logs" / "app.log").read_text(encoding="utf-8"), "")
             self.assertEqual(list((root / "logs" / "conversations").iterdir()), [])
-            self.assertEqual(list((root / "exports" / "subtitles").iterdir()), [])
+            self.assertEqual((root / "exports" / "subtitles" / "session.srt").read_text(encoding="utf-8"), "secret")
             self.assertEqual(sorted(path.name for path in custom_logs.iterdir()), ["data.jsonl", "notes.md", "notes.txt", "unrelated"])
             self.assertEqual((custom_logs / "notes.txt").read_text(encoding="utf-8"), "keep")
             self.assertEqual((custom_logs / "notes.md").read_text(encoding="utf-8"), "keep")
@@ -596,6 +596,99 @@ class ConfigTests(unittest.TestCase):
             self.assertFalse((external / "session.jsonl").exists())
             self.assertFalse((external / "session.md").exists())
             self.assertEqual((external / "notes.txt").read_text(encoding="utf-8"), "keep")
+
+    def test_new_install_defaults_to_auto_device_and_saved_device_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(load_config(root)["device"], "auto")
+            save_config(root, DEFAULT_CONFIG | {"device": "cuda"})
+            self.assertEqual(load_config(root)["device"], "cuda")
+
+    def test_damaged_cache_is_moved_aside_and_clear_cache_removes_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "cache" / "translation_cache.db"
+            corrupt = db_path.with_name("translation_cache.db.corrupt")
+            db_path.parent.mkdir(parents=True)
+            corrupt.write_bytes(b"older")
+            db_path.write_bytes(b"not a database" * 100)
+
+            ensure_app_dirs(root)
+
+            self.assertEqual(corrupt.read_bytes(), b"not a database" * 100)
+            cache_translation(db_path, "entry", "local", "en", "zh", "hello", "hi")
+            self.assertEqual(cached_translation(db_path, "entry"), "hi")
+            clear_cache(root)
+            self.assertFalse(corrupt.exists())
+
+    def test_newer_or_locked_cache_is_left_in_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "cache" / "translation_cache.db"
+            ensure_app_dirs(root)
+            db = sqlite3.connect(db_path)
+            db.execute("PRAGMA user_version = 99")
+            db.commit()
+            db.close()
+            before = db_path.read_bytes()
+
+            ensure_app_dirs(root)
+            with patch("realtime_audio_translator.config._ensure_cache", side_effect=sqlite3.OperationalError("database is locked")):
+                ensure_app_dirs(root)
+
+            self.assertEqual(db_path.read_bytes(), before)
+            self.assertFalse(db_path.with_name("translation_cache.db.corrupt").exists())
+
+    def test_damaged_state_without_backup_is_reset_but_settings_are_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "config" / "state.json"
+            save_config(root, DEFAULT_CONFIG | {"target_language": "ja"})
+            for case in ("load", "update"):
+                with self.subTest(case):
+                    state.write_text("{broken", encoding="utf-8")
+                    state.with_suffix(".json.bak").unlink(missing_ok=True)
+                    if case == "load":
+                        self.assertEqual(load_config(root)["target_language"], "ja")
+                    else:
+                        save_config_state(root, DEFAULT_CONFIG | {"last_error": "x"}, {"last_error"})
+                    self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["schema_version"], 1)
+
+    def test_blocked_settings_file_is_retried_and_never_replaced_by_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            save_config(root, DEFAULT_CONFIG | {"target_language": "ko"})
+            save_config(root, DEFAULT_CONFIG | {"target_language": "ja"})
+            settings = root / "config" / "settings.json"
+            before = settings.read_bytes()
+            real_open = Path.open
+            failures = [100]
+
+            def blocked_open(path, *args, **kwargs):
+                if path == settings and failures[0]:
+                    failures[0] -= 1
+                    raise PermissionError("locked")
+                return real_open(path, *args, **kwargs)
+
+            with patch.object(Path, "open", blocked_open), patch("realtime_audio_translator.config.time.sleep") as sleep:
+                with self.assertRaisesRegex(OSError, "settings.json"):
+                    load_config(root)
+                self.assertAlmostEqual(sum(call.args[0] for call in sleep.call_args_list), 1.0)
+                failures[0] = 2
+                self.assertEqual(load_config(root)["target_language"], "ja")
+            self.assertEqual(settings.read_bytes(), before)
+
+    def test_damaged_settings_without_backup_still_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = root / "config" / "settings.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text("{broken", encoding="utf-8")
+
+            with self.assertRaises(ValueError):
+                load_config(root)
+
+            self.assertEqual(settings.read_text(encoding="utf-8"), "{broken")
 
     def test_app_log_appends_json_lines(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,14 +1,17 @@
+import gc
 import queue
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 from realtime_audio_translator.asr import TranscriptionResult
 from realtime_audio_translator.config import DEFAULT_CONFIG, _has_reparse_point, clear_cache, clear_logs, ensure_app_dirs, ensure_glossary_file, load_config, log_files_to_clear, save_audio_devices, save_config
 from realtime_audio_translator.audio import DeviceResolutionError, WorkerHealth, device_identity
-from realtime_audio_translator.engine import RealtimeEngine, audio_devices_overlap, direction_label, drain_queue, overlay_text_from_config, safe_target_language, trim_transcript_overlap
+from realtime_audio_translator.engine import RealtimeEngine, audio_devices_overlap, direction_label, drain_queue, overlay_text_from_config, safe_target_language, same_physical_output, trim_transcript_overlap
 from realtime_audio_translator.providers import TextToSpeech, TranslationResult, Translator, build_google_translate_request, build_openai_translation_request, google_access_token
 from tests.helpers import QueuedWorker, StaticTranscriber, StoppingTranslator, write_wav
 
@@ -115,6 +118,12 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(trim_transcript_overlap("we cross the boundary", "the boundary without loss"), "without loss")
         self.assertEqual(trim_transcript_overlap("跨越邊界", "邊界不漏字"), "不漏字")
         self.assertEqual(trim_transcript_overlap("hello world", "new words"), "new words")
+
+    def test_transcript_overlap_keeps_chance_repeats(self):
+        for previous, current in (("我覺得很好", "好像下雨了"), ("what is it", "it was late"), ("Yes", "estimate")):
+            with self.subTest(current=current):
+                self.assertEqual(trim_transcript_overlap(previous, current), current)
+        self.assertEqual(trim_transcript_overlap("cross the boundary", "boundary without loss"), "without loss")
 
     def test_engine_stops_running_when_its_only_capture_direction_fails(self):
         statuses = []
@@ -632,7 +641,7 @@ class EngineTests(unittest.TestCase):
                 raise RuntimeError("找不到 en→zh 的本機翻譯模型")
 
         class TTS:
-            def speak_local(self, text, device):
+            def speak_local(self, text, device, target_language=""):
                 spoken.append((text, device))
 
         class Log:
@@ -774,6 +783,7 @@ class EngineTests(unittest.TestCase):
         config = DEFAULT_CONFIG.copy()
         config["record_logs"] = False
         config["source_language"] = "auto"
+        config["target_language"] = "zh"
         engine = RealtimeEngine(Path("."), config, lambda speaker, mine: None, lambda status: None)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -872,7 +882,7 @@ class EngineTests(unittest.TestCase):
                 return TranslationResult("hi")
 
         class TTS:
-            def speak_local(self, text, device):
+            def speak_local(self, text, device, target_language=""):
                 spoken.append((text, device))
 
             def synthesize_google_linear16(self, text, language_code):
@@ -925,7 +935,7 @@ class EngineTests(unittest.TestCase):
                 return TranslationResult("你好")
 
         class TTS:
-            def speak_local(self, text, device):
+            def speak_local(self, text, device, target_language=""):
                 spoken.append((text, device))
 
         class Worker:
@@ -1018,7 +1028,7 @@ class EngineTests(unittest.TestCase):
                 return TranslationResult("hi")
 
         class TTS:
-            def speak_local(self, text, device):
+            def speak_local(self, text, device, target_language=""):
                 raise RuntimeError("no audio")
 
         class Worker:
@@ -1044,7 +1054,7 @@ class EngineTests(unittest.TestCase):
         engine = RealtimeEngine(Path("."), config, lambda speaker, mine: None, lambda status: None)
 
         class TTS:
-            def speak_local(self, text, device):
+            def speak_local(self, text, device, target_language=""):
                 pass
 
         engine._pipeline("me").tts = TTS()
@@ -1062,7 +1072,7 @@ class EngineTests(unittest.TestCase):
         engine = RealtimeEngine(Path("."), config, lambda speaker, mine: (overlays.append(speaker), second_subtitle.set() if len(overlays) == 2 else None), lambda status: None)
 
         class TTS:
-            def speak_local(self, text, device, cancel_event):
+            def speak_local(self, text, device, cancel_event, target_language=""):
                 tts_started.set()
                 cancel_event.wait(2)
                 return {}
@@ -1119,7 +1129,7 @@ class EngineTests(unittest.TestCase):
             def __init__(self, direction):
                 self.direction = direction
 
-            def speak_local(self, text, device, cancel_event):
+            def speak_local(self, text, device, cancel_event, target_language=""):
                 started[self.direction].set()
                 release.wait(2)
                 return {}
@@ -1134,36 +1144,39 @@ class EngineTests(unittest.TestCase):
         release.set()
         engine.stop()
 
-    def test_tts_queue_keeps_only_latest_waiting_translation(self):
+    def test_tts_queue_keeps_three_waiting_translations_and_reports_dropped_ones(self):
         config = DEFAULT_CONFIG.copy()
         config.update({"record_logs": False, "tts_provider": "local"})
         started = threading.Event()
         release = threading.Event()
         spoken = []
-        engine = RealtimeEngine(Path("."), config, lambda speaker, mine: None, lambda status: None)
+        statuses = []
+        engine = RealtimeEngine(Path("."), config, lambda speaker, mine: None, statuses.append)
         engine.running = True
         engine._session = "tts-session"
 
         class TTS:
-            def speak_local(self, text, device, cancel_event):
+            def speak_local(self, text, device, cancel_event, target_language=""):
                 spoken.append(text)
                 if text == "active":
                     started.set()
                     release.wait(2)
                 return {"last_tts_synthesis_seconds": 0.1, "last_tts_playback_seconds": 0.2}
 
-        engine._pipeline("me").tts = TTS()
+        engine._pipeline("me").tts = engine._pipeline("speaker").tts = TTS()
         engine._enqueue_tts("me", "active", "en", "output", "tts-session", {})
         self.assertTrue(started.wait(1))
         engine._enqueue_tts("me", "stale", "en", "output", "tts-session", {})
-        engine._enqueue_tts("me", "latest", "en", "output", "tts-session", {})
-        self.assertEqual(engine.config["last_tts_queue_depth"], 1)
+        for text in ("one", "two", "three"):
+            engine._enqueue_tts("speaker", text, "zh", "output", "tts-session", {})
+        self.assertEqual(engine.config["last_tts_queue_depth"], 3)
+        self.assertEqual(statuses, ["麥克風：語音播放落後，已略過 1 句"])
         release.set()
         deadline = time.monotonic() + 1
-        while spoken != ["active", "latest"] and time.monotonic() < deadline:
+        while spoken != ["active", "one", "two", "three"] and time.monotonic() < deadline:
             time.sleep(0.01)
 
-        self.assertEqual(spoken, ["active", "latest"])
+        self.assertEqual(spoken, ["active", "one", "two", "three"])
         self.assertEqual(engine.config["last_tts_synthesis_seconds"], 0.1)
         self.assertEqual(engine.config["last_tts_playback_seconds"], 0.2)
         engine.stop()
@@ -1178,7 +1191,7 @@ class EngineTests(unittest.TestCase):
         engine._session = "tts-session"
 
         class TTS:
-            def speak_local(self, text, device, cancel_event):
+            def speak_local(self, text, device, cancel_event, target_language=""):
                 started.set()
                 cancel_event.wait(2)
                 if cancel_event.is_set():
@@ -1207,7 +1220,7 @@ class EngineTests(unittest.TestCase):
         engine._session = "tts-session"
 
         class TTS:
-            def speak_local(self, text, device, cancel_event):
+            def speak_local(self, text, device, cancel_event, target_language=""):
                 started.set()
                 while not release.wait(0.01):
                     if cancel_event.is_set():
@@ -1248,13 +1261,13 @@ class EngineTests(unittest.TestCase):
         engine._session = "tts-session"
 
         class MicTTS:
-            def speak_local(self, text, device, cancel_event):
+            def speak_local(self, text, device, cancel_event, target_language=""):
                 mic_started.set()
                 cancel_event.wait(2)
                 return {}
 
         class SpeakerTTS:
-            def speak_local(self, text, device, cancel_event):
+            def speak_local(self, text, device, cancel_event, target_language=""):
                 speaker_spoken.set()
                 return {}
 
@@ -1280,13 +1293,13 @@ class EngineTests(unittest.TestCase):
         engine._session = "tts-session"
 
         class SpeakerTTS:
-            def speak_local(self, text, device, cancel_event):
+            def speak_local(self, text, device, cancel_event, target_language=""):
                 speaker_started.set()
                 cancel_event.wait(2)
                 return {}
 
         class MicTTS:
-            def speak_local(self, text, device, cancel_event):
+            def speak_local(self, text, device, cancel_event, target_language=""):
                 mic_spoken.set()
                 return {}
 
@@ -1307,7 +1320,7 @@ class EngineTests(unittest.TestCase):
         spoken = []
 
         class TTS:
-            def speak_local(self, text, device):
+            def speak_local(self, text, device, target_language=""):
                 spoken.append(text)
 
         engine._pipeline("me").tts = TTS()
@@ -1327,7 +1340,7 @@ class EngineTests(unittest.TestCase):
         engine._session = "tts-session"
 
         class TTS:
-            def speak_local(self, text, device, cancel_event):
+            def speak_local(self, text, device, cancel_event, target_language=""):
                 started.set()
                 cancel_event.wait(2)
                 if cancel_event.is_set():
@@ -1392,7 +1405,7 @@ class EngineTests(unittest.TestCase):
         engine._session = "tts-session"
 
         class TTS:
-            def speak_local(self, text, device, cancel_event):
+            def speak_local(self, text, device, cancel_event, target_language=""):
                 started.set()
                 cancel_event.wait(2)
                 return {}
@@ -1592,9 +1605,11 @@ class EngineTests(unittest.TestCase):
 
         self.assertFalse(engine.running)
         self.assertEqual(statuses[-1], "沒有可用音訊裝置")
-        self.assertIs(engine.transcriber.cancel_event, engine._cancel)
+        transcriber = engine.transcriber
+        self.assertIs(transcriber.cancel_event, engine._cancel)
         engine.stop()
-        self.assertTrue(engine.transcriber.cancel_event.is_set())
+        self.assertTrue(transcriber.cancel_event.is_set())
+        self.assertIsNone(engine.transcriber)
 
     def test_engine_default_microphone_capture_uses_microphone_not_cable_output(self):
         import realtime_audio_translator.engine as engine_module
@@ -1746,7 +1761,7 @@ class EngineTests(unittest.TestCase):
                         return TranslationResult("過期")
 
                 class Tts:
-                    def speak_local(self, text, device, cancel_event=None):
+                    def speak_local(self, text, device, cancel_event=None, target_language=""):
                         if blocked_stage == "tts":
                             entered.set()
                             (cancel_event or release).wait()
@@ -1996,6 +2011,248 @@ class EngineStateWriteTests(unittest.TestCase):
         self.assertEqual(save.call_count, 1)
         self.assertEqual(save.call_args.args[2], {"last_latency_seconds"})
         self.assertEqual(engine.config["last_source_text"], "secret")
+
+    def test_failed_state_writes_are_retried_and_never_raised(self):
+        engine = RealtimeEngine(Path("."), DEFAULT_CONFIG.copy(), lambda speaker, mine: None, lambda message: None, Path("unused"))
+        engine._record_metrics("me", {"last_latency_seconds": 1.0}, {"last_latency_seconds"})
+        with patch("realtime_audio_translator.engine.save_config_state", side_effect=OSError("locked")), self.assertLogs("realtime_audio_translator.engine", "WARNING"):
+            engine._flush_state()
+            engine._save_state({"last_asr_failed"})
+        with patch("realtime_audio_translator.engine.save_config_state") as save:
+            engine._flush_state()
+        self.assertEqual(save.call_args.args[2], {"last_latency_seconds"})
+
+
+class SpeechOutputTests(unittest.TestCase):
+    def engine(self, **config):
+        self.statuses, self.overlays, self.spoken = [], [], []
+        values = DEFAULT_CONFIG | {"record_logs": False, "tts_provider": "local", "virtual_mic_enabled": True, "speaker_tts_enabled": True} | config
+        engine = RealtimeEngine(Path("."), values, lambda speaker, mine: self.overlays.append((speaker, mine)), self.statuses.append)
+        engine.running = True
+        engine._session = "speech"
+
+        class TTS:
+            def speak_local(self, text, device, cancel_event=None, target_language=""):
+                return {}
+
+        for direction in ("speaker", "me"):
+            engine._pipeline(direction).tts = TTS()
+        engine._enqueue_tts = lambda direction, text, *args: self.spoken.append((direction, text))
+        return engine
+
+    def process(self, engine, direction, transcribe, translate, timing=None):
+        class Transcriber:
+            def transcribe(self, wav, source_language):
+                return transcribe(source_language)
+
+        class Translator:
+            def translate(self, text, source_language, target_language):
+                return translate(text)
+
+        class Worker:
+            def __init__(self, wav):
+                self.queue = queue.Queue()
+                self.queue.put(wav)
+
+            def take_timing(self, wav):
+                return dict(timing or {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "clip.wav"
+            write_wav(wav, 12000)
+            engine.transcriber = Transcriber()
+            engine._pipeline(direction).translator = Translator()
+            thread = threading.Thread(target=engine._process_segments, args=(direction, Worker(wav), "speech"))
+            thread.start()
+            deadline = time.monotonic() + 3
+            while wav.exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            engine.running = False
+            thread.join(3)
+        self.assertFalse(thread.is_alive())
+
+    def test_pause_during_translation_drops_the_segment_even_after_resume(self):
+        for resume in (False, True):
+            with self.subTest(resume=resume):
+                engine = self.engine()
+
+                def translate(text):
+                    engine.set_paused(True)
+                    if resume:
+                        engine.set_paused(False)
+                    return TranslationResult("hi")
+
+                self.process(engine, "me", lambda language: TranscriptionResult("你好", language), translate)
+
+                self.assertEqual(self.overlays, [])
+                self.assertEqual(self.spoken, [])
+
+    def test_pause_cancels_playback_and_resume_speaks_only_new_text(self):
+        engine = self.engine()
+        del engine._enqueue_tts
+        started, cancelled = threading.Event(), threading.Event()
+        spoken = []
+
+        class TTS:
+            def speak_local(self, text, device, cancel_event, target_language=""):
+                spoken.append(text)
+                started.set()
+                if text == "active" and cancel_event.wait(2):
+                    cancelled.set()
+                return {}
+
+        engine._pipeline("me").tts = TTS()
+        engine._enqueue_tts("me", "active", "en", "output", "speech", {})
+        self.assertTrue(started.wait(1))
+        engine._enqueue_tts("me", "queued", "en", "output", "speech", {})
+        engine.set_paused(True)
+        self.assertTrue(cancelled.wait(1))
+        engine._enqueue_tts("me", "while paused", "en", "output", "speech", {})
+        engine.set_paused(False)
+        engine._enqueue_tts("me", "old", "en", "output", "speech", {"_capture_started_perf": engine._resumed_perf - 0.1})
+        engine._enqueue_tts("me", "new", "en", "output", "speech", {})
+        deadline = time.monotonic() + 1
+        while "new" not in spoken and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        self.assertEqual(spoken, ["active", "new"])
+        engine.set_virtual_mic_muted(True)
+        engine.set_paused(True)
+        engine.set_paused(False)
+        self.assertTrue(engine._virtual_mic_cancel.is_set())
+        self.assertFalse(engine._speaker_translation_cancel.is_set())
+        engine.stop()
+
+    def test_same_physical_output_matches_across_host_apis(self):
+        devices = [
+            {"index": index, "name": name, "hostapi": hostapi, "input_channels": 0, "output_channels": 2, "default_samplerate": 48000.0}
+            for index, name, hostapi in (
+                (1, "Sound Mapper", "MME"), (2, "Speakers", "MME"), (3, "CABLE In 16ch (VB-Audio Virtual", "MME"),
+                (4, "Speakers", "Windows WASAPI"), (5, "CABLE In 16ch (VB-Audio Virtual Cable)", "Windows WASAPI"), (6, "Speakers", "Windows WASAPI"),
+            )
+        ]
+        with patch("realtime_audio_translator.engine.list_audio_devices", return_value=devices), patch("realtime_audio_translator.engine.find_device", return_value=2):
+            for left, right, expected in ((2, 2, True), (2, 4, True), (1, 4, True), (3, 5, True), (2, 5, False), (4, 6, False)):
+                with self.subTest(left=left, right=right):
+                    self.assertEqual(same_physical_output(left, right), expected)
+
+    def test_speaker_audio_overlapping_own_playback_is_not_translated(self):
+        for tts_direction, capture_device, dropped in (("speaker", 7, True), ("me", 7, True), ("speaker", 8, False)):
+            with self.subTest(tts_direction=tts_direction, capture_device=capture_device):
+                engine = self.engine()
+                engine._speaker_capture_device = capture_device
+                began = time.perf_counter()
+                with patch("realtime_audio_translator.engine.find_device", return_value=7), patch("realtime_audio_translator.engine.list_audio_devices", return_value=[]):
+                    engine._speak_translation(tts_direction, "你好", "zh", "", "speech", {}, threading.Event())
+                ended = time.perf_counter()
+                self.assertFalse(engine._overlaps_playback({"_capture_started_perf": began - 2, "_capture_completed_perf": began - 1}))
+                self.assertFalse(engine._overlaps_playback({"_capture_started_perf": ended + 0.4, "_capture_completed_perf": ended + 1}))
+                heard = []
+                self.process(
+                    engine, "speaker", lambda language: heard.append(language) or TranscriptionResult("hello", "en"), lambda text: TranslationResult("你好"),
+                    {"_capture_started_perf": began + 0.1, "_capture_completed_perf": began + 1},
+                )
+
+                self.assertEqual(heard, [] if dropped else ["auto"])
+                self.assertEqual(any("使用同一個輸出" in status for status in self.statuses), dropped)
+
+    def test_speaker_audio_during_active_playback_is_dropped(self):
+        engine = self.engine()
+        engine._echo_windows.append([10.0, None])
+        self.assertTrue(engine._overlaps_playback({"_capture_started_perf": 50.0, "_capture_completed_perf": 51.0}))
+
+    def test_speech_already_in_target_language_skips_provider_and_speech(self):
+        engine = self.engine()
+        translated = []
+        with patch("realtime_audio_translator.engine.to_traditional", return_value="軟體"):
+            self.process(engine, "speaker", lambda language: TranscriptionResult("软件", "zh"), translated.append)
+
+        self.assertEqual(translated, [])
+        self.assertEqual(self.spoken, [])
+        self.assertEqual(self.overlays, [("zh: 軟體", "")])
+        self.assertFalse(engine.config["last_translation_empty"])
+        self.assertEqual(engine.config.get("last_provider_error_count", 0), 0)
+
+    def test_missing_windows_voice_is_reported_once_per_language(self):
+        from realtime_audio_translator.tts import LocalVoiceUnavailable
+
+        engine = self.engine()
+        calls = []
+
+        class TTS:
+            def speak_local(self, text, device, cancel_event=None, target_language=""):
+                calls.append(target_language)
+                raise LocalVoiceUnavailable(target_language)
+
+        engine._pipeline("me").tts = TTS()
+        for target in ("ko", "ko", "ja"):
+            engine._speak_translation("me", "text", target, "", "speech", {}, threading.Event())
+
+        self.assertEqual(calls, ["ko", "ja"])
+        self.assertEqual(sum("未安裝 ko 的 Windows 語音" in status for status in self.statuses), 1)
+        self.assertEqual(len(self.statuses), 2)
+
+    def test_windows_voice_follows_target_language(self):
+        import realtime_audio_translator.tts as tts_module
+
+        environments = []
+        missing = subprocess.CalledProcessError(tts_module.MISSING_VOICE_EXIT_CODE, "powershell")
+        with patch.object(tts_module.subprocess, "run", side_effect=lambda *args, **kwargs: environments.append(kwargs["env"])), patch.object(tts_module, "_play_wav"):
+            for target in ("zh", "en", "ja", "ko", ""):
+                tts_module.speak_windows_sapi("text", "device", target_language=target)
+        self.assertEqual([environment["RAT_TTS_LANGUAGES"] for environment in environments], ["404;804", "409", "411", "412", ""])
+        with patch.object(tts_module.subprocess, "run", side_effect=missing):
+            with self.assertRaises(tts_module.LocalVoiceUnavailable):
+                tts_module.speak_windows_sapi("text", target_language="ko")
+            with self.assertRaises(subprocess.CalledProcessError):
+                tts_module.speak_windows_sapi("text")
+
+    def test_stop_releases_the_transcriber_once_workers_end(self):
+        engine = self.engine()
+        engine.transcriber = StaticTranscriber("hello")
+        released = weakref.ref(engine.transcriber)
+        finish = threading.Event()
+        thread = threading.Thread(target=finish.wait)
+        engine.threads = [thread]
+        thread.start()
+
+        engine.stop(join_timeout=0.01)
+        self.assertIsNotNone(engine.transcriber)
+        finish.set()
+        engine.stop(join_timeout=1)
+        gc.collect()
+
+        self.assertIsNone(engine.transcriber)
+        self.assertIsNone(released())
+        engine._process_segments("me", None, "speech")
+
+    def test_transcriber_loaded_after_stop_is_not_kept(self):
+        engine = RealtimeEngine(Path("."), DEFAULT_CONFIG | {"record_logs": False}, lambda speaker, mine: None, lambda status: None)
+
+        def load(*args, **kwargs):
+            engine.stop()
+            return StaticTranscriber("hello")
+
+        with patch("realtime_audio_translator.engine.AudioTranscriber", side_effect=load):
+            engine.start()
+
+        self.assertIsNone(engine.transcriber)
+
+    def test_running_status_reports_slow_recognition(self):
+        for device, active, warned in (("cuda", "cuda", True), ("auto", "", True), ("auto", "cpu", False)):
+            with self.subTest(device=device, active=active):
+                statuses = []
+                engine = RealtimeEngine(Path("."), DEFAULT_CONFIG | {"record_logs": False, "device": device}, lambda speaker, mine: None, statuses.append)
+                engine._start_direction = lambda *args: True
+                transcriber = StaticTranscriber("", fallback_reason="cublas64_12.dll", active_device=active)
+                with patch("realtime_audio_translator.engine.AudioTranscriber", return_value=transcriber):
+                    if warned:
+                        with self.assertLogs("realtime_audio_translator.engine", "WARNING"):
+                            engine.start()
+                    else:
+                        engine.start()
+
+                self.assertEqual(statuses[-1], "執行中" + ("；辨識以相容模式執行，速度較慢：cublas64_12.dll" if warned else ""))
 
 
 if __name__ == "__main__":

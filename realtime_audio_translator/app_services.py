@@ -1,3 +1,4 @@
+import importlib.util
 import math
 import subprocess
 import threading
@@ -9,7 +10,7 @@ from pathlib import Path
 
 from .audio import DeviceResolutionError, audio_frame_stream, audio_segment_active, capture_audio, capture_wav, find_device
 from .commands import refresh_commands
-from .diagnostics import DiagnosticIssue, collect_diagnostics
+from .diagnostics import DiagnosticIssue, collect_diagnostics, offline_translation_ready
 from .localization import translate
 from .models import download_model, model_status
 from .offline_translation import download_translation_models
@@ -66,6 +67,12 @@ class ModelService:
 
     def download(self, model: str, target: Path, progress, cancel: threading.Event, language: str = "zh-TW") -> Path:
         return download_model(model, target, progress, cancel, language=language)
+
+    def translation_ready(self, config: dict) -> bool:
+        """Whether local translation has a server URL, an installed Argos Translate, or models for the chosen languages."""
+        if config.get("provider") != "local" or str(config.get("local_translate_url", "")).strip():
+            return True
+        return importlib.util.find_spec("argostranslate") is not None or offline_translation_ready(config, install=True)
 
     def download_translation(self, config: dict, source: str, target: str, registry=None) -> list:
         return download_translation_models(config, source, target, registry)

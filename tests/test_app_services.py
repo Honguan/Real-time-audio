@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from realtime_audio_translator.app_controller import AppController
-from realtime_audio_translator.app_services import AudioDiagnosticsService, RuntimeService, UpdateService
+from realtime_audio_translator.app_services import AudioDiagnosticsService, ModelService, RuntimeService, UpdateService
 
 
 class AppControllerTests(unittest.TestCase):
@@ -294,6 +294,16 @@ class RuntimeServiceTests(unittest.TestCase):
             result = service.check(Path("runtime"), "cpu", "int8")
 
         self.assertTrue(result.ffmpeg_failed)
+
+
+class ModelServiceTests(unittest.TestCase):
+    def test_translation_check_applies_only_to_local_offline_models(self):
+        with (
+            patch("realtime_audio_translator.app_services.offline_translation_ready", return_value=False),
+            patch("realtime_audio_translator.app_services.importlib.util.find_spec", return_value=None),
+        ):
+            for config, expected in (({"provider": "google"}, True), ({"provider": "local", "local_translate_url": "http://127.0.0.1:5000"}, True), ({"provider": "local"}, False)):
+                self.assertEqual(ModelService().translation_ready(config), expected)
 
 
 class AudioDiagnosticsServiceTests(unittest.TestCase):

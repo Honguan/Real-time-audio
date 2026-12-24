@@ -10,7 +10,7 @@ from realtime_audio_translator.config import DEFAULT_CONFIG
 from realtime_audio_translator.diagnostics import DiagnosticIssue, collect_diagnostics
 from realtime_audio_translator.engine import RealtimeEngine, direction_label
 from realtime_audio_translator.gui import SETTING_ROWS, TranslatorApp, setup_guide_message
-from realtime_audio_translator.localization import ENGLISH, SUPPORTED_LANGUAGES, missing_translation_keys, normalize_language, translate, translate_known
+from realtime_audio_translator.localization import DIAGNOSTICS_ENGLISH, ENGLISH, SUPPORTED_LANGUAGES, missing_translation_keys, normalize_language, translate, translate_known
 from realtime_audio_translator.models import _progress_text
 from realtime_audio_translator.release_updater import release_update_message
 
@@ -70,6 +70,35 @@ class LocalizationTests(unittest.TestCase):
         self.assertTrue(issues)
         messages = " ".join(f"{issue.title} {issue.detail} {issue.fix}" for issue in issues)
         self.assertFalse(any("\u4e00" <= character <= "\u9fff" for character in messages), messages)
+
+    def test_every_diagnostic_has_complete_english_texts(self):
+        source = (Path(__file__).parents[1] / "realtime_audio_translator" / "diagnostics.py").read_text(encoding="utf-8")
+        calls = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "DiagnosticIssue"]
+        codes = {call.args[0].value for call in calls if isinstance(call.args[0], ast.Constant)} | {"translation_quality_signal", "translation_quality_unavailable"}
+
+        self.assertGreater(len(codes), 30)
+        self.assertEqual({key.partition(".")[0] for key in DIAGNOSTICS_ENGLISH}, codes)
+
+    def test_english_diagnostics_fill_in_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = DEFAULT_CONFIG | {
+                "app_language": "en", "runtime_dir": str(Path(tmp) / "runtime"), "models_path": str(Path(tmp) / "models"), "model": "large-test", "device": "cuda",
+                "source_language": "auto", "last_detected_language": "ja", "last_language_model_score": 0.4, "last_asr_model_score": -0.5,
+                "last_source_text": "x", "last_provider_quality_signal": 0.7, "last_translation_heuristic_warning": "快取結果，未重新評分",
+                "last_asr_latency_seconds": 9, "last_translation_latency_seconds": 9, "last_queue_wait_seconds": 9, "last_end_to_end_p95_seconds": 9,
+                "last_tts_synthesis_seconds": 9, "last_tts_playback_seconds": 9, "last_error": "timeout", "last_asr_failed": True,
+                "last_cuda_devices": 0, "scenario": "game_voice", "performance_mode": "quality", "virtual_mic_enabled": True,
+            }
+            issues = collect_diagnostics(config, Path(tmp))
+
+        messages = " ".join(f"{issue.title} {issue.detail} {issue.fix}" for issue in issues)
+        self.assertFalse(any("\u4e00" <= character <= "\u9fff" for character in messages), messages)
+        self.assertNotIn("{", messages)
+        details = {issue.code: issue.detail for issue in issues}
+        self.assertEqual(details["model_missing"], "Current model: large-test")
+        self.assertIn("faster-whisper-xxl.exe", details["runtime_missing"])
+        self.assertIn("medium model", details["auto_tune_recommended"])
+        self.assertIn("9.0 seconds", details["asr_latency_high"])
 
     def test_engine_status_uses_app_language(self):
         engine = RealtimeEngine.__new__(RealtimeEngine)

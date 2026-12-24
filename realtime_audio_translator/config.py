@@ -1,12 +1,16 @@
 import json
+import logging
 import os
 import shutil
+import sqlite3
 import stat
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from .ai_memory import _ensure_cache
+from .app_log import APP_LOG_LOCK, APP_LOG_NAMES
 
 
 APP_DIR = Path(os.environ.get("REALTIME_AUDIO_HOME", Path.home() / ".realtime-audio"))
@@ -27,7 +31,7 @@ DEFAULT_CONFIG = {
     "performance_mode": "balanced",
     "model": "small",
     "compute_type": "auto",
-    "device": "cuda",
+    "device": "auto",
     "speaker_device": "",
     "microphone_device": "",
     "speaker_enabled": True,
@@ -215,6 +219,8 @@ SETTING_RANGES = {
 }
 _CONFIG_LOCKS: dict[Path, threading.RLock] = {}
 _CONFIG_LOCKS_GUARD = threading.Lock()
+_CACHE_RECOVERY_LOCK = threading.Lock()
+_READ_RETRY_DELAYS = (0.1, 0.2, 0.3, 0.4)
 
 
 def validate_language_pair(config: dict) -> None:
@@ -256,7 +262,27 @@ def ensure_app_dirs(root: Path = APP_DIR) -> None:
     app_log = root / "logs" / "app.log"
     if not app_log.exists():
         app_log.write_text("", encoding="utf-8")
-    _ensure_cache(root / "cache" / "translation_cache.db")
+    _ensure_default_cache(root / "cache" / "translation_cache.db")
+
+
+def _ensure_default_cache(db_path: Path) -> None:
+    """Prepare the translation cache, moving a damaged file to a .corrupt name; never blocks startup."""
+    with _CACHE_RECOVERY_LOCK:
+        try:
+            _ensure_cache(db_path)
+        except (RuntimeError, sqlite3.Error) as error:
+            # Damage raises DatabaseError itself; locks and I/O trouble raise its OperationalError subclass.
+            damaged = type(error) is sqlite3.DatabaseError
+            logging.getLogger(__name__).warning("Translation cache unavailable (%s)", type(error).__name__)
+            if not damaged:
+                return
+            try:
+                os.replace(db_path, db_path.with_name(f"{db_path.name}.corrupt"))
+                for suffix in ("-journal", "-wal", "-shm"):
+                    db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
+                _ensure_cache(db_path)
+            except (OSError, sqlite3.Error) as recovery_error:
+                logging.getLogger(__name__).warning("Translation cache recovery failed (%s)", type(recovery_error).__name__)
 
 
 def ensure_glossary_file(glossary: Path) -> Path:
@@ -301,21 +327,31 @@ def _atomic_write_json(path: Path, document: dict, backup_current: bool = True) 
             backup_temporary_path.unlink(missing_ok=True)
 
 
+def _read_json(path: Path, validator) -> dict:
+    """Read a JSON object, retrying briefly while another program blocks the file."""
+    for delay in (*_READ_RETRY_DELAYS, None):
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                document = json.load(handle)
+            break
+        except FileNotFoundError:
+            raise
+        except OSError as error:
+            if delay is None:
+                raise OSError(f"無法讀取設定檔，檔案可能正被其他程式使用：{path}") from error
+            time.sleep(delay)
+    if not isinstance(document, dict) or not validator(document):
+        raise ValueError(f"設定檔必須是 JSON object：{path}")
+    return document
+
+
 def _read_json_with_backup(path: Path, validator=lambda document: True) -> tuple[dict, bool]:
     try:
-        with path.open("r", encoding="utf-8") as handle:
-            document = json.load(handle)
-        if not isinstance(document, dict) or not validator(document):
-            raise ValueError(f"設定檔必須是 JSON object：{path}")
-        return document, False
-    except (json.JSONDecodeError, OSError, ValueError) as error:
-        backup = path.with_suffix(path.suffix + ".bak")
+        return _read_json(path, validator), False
+    except (FileNotFoundError, ValueError) as error:
         try:
-            with backup.open("r", encoding="utf-8") as handle:
-                document = json.load(handle)
-            if not isinstance(document, dict) or not validator(document):
-                raise ValueError
-        except (json.JSONDecodeError, OSError, ValueError):
+            document = _read_json(path.with_suffix(path.suffix + ".bak"), validator)
+        except (FileNotFoundError, ValueError):
             raise ValueError(f"設定檔損毀或 schema_version/格式無效，且無法從備份復原：{path}") from error
         _atomic_write_json(path, document, backup_current=False)
         return document, True
@@ -407,8 +443,8 @@ class ConfigStore:
             source = self.settings_path if self.settings_path.exists() else self.legacy_path
             if not source.exists():
                 config = DEFAULT_CONFIG.copy()
-                if self.state_path.exists():
-                    state_document, _recovered = _read_json_with_backup(self.state_path, self._valid_state_document)
+                state_document = self._read_state()[0] if self.state_path.exists() else None
+                if state_document:
                     config.update(state_document["session_metrics"])
                     config.update(state_document["diagnostics"])
                 config = normalize_config(config)
@@ -447,13 +483,14 @@ class ConfigStore:
             state_missing = not self.state_path.exists()
             state_document = None
             if not state_missing:
-                state_document, state_recovered = _read_json_with_backup(self.state_path, self._valid_state_document)
+                state_document, state_recovered = self._read_state()
+                recovered = recovered or state_recovered
+            if state_document:
                 loaded = {
                     **loaded,
                     **state_document.get("session_metrics", {}),
                     **state_document.get("diagnostics", {}),
                 }
-                recovered = recovered or state_recovered
             config = normalize_config(loaded)
             expected_settings = {key: config[key] for key in SETTINGS_KEYS}
             expected_state = {
@@ -466,6 +503,14 @@ class ConfigStore:
             if self.legacy_path.exists() and self.settings_path.exists():
                 self.legacy_path.unlink()
             return config
+
+    def _read_state(self) -> tuple[dict | None, bool]:
+        """Return the metrics document, or None when neither it nor its backup is usable."""
+        try:
+            return _read_json_with_backup(self.state_path, self._valid_state_document)
+        except ValueError as error:
+            logging.getLogger(__name__).warning("Resetting damaged state file (%s)", type(error).__name__)
+            return None, False
 
     @staticmethod
     def _valid_settings_document(document: dict) -> bool:
@@ -495,8 +540,8 @@ class ConfigStore:
         with self.lock:
             ensure_app_dirs(self.root)
             current = DEFAULT_CONFIG.copy()
-            if self.state_path.exists():
-                document, _recovered = _read_json_with_backup(self.state_path, self._valid_state_document)
+            document = self._read_state()[0] if self.state_path.exists() else None
+            if document:
                 current.update(document["session_metrics"])
                 current.update(document["diagnostics"])
             for key in keys:
@@ -595,7 +640,7 @@ def log_files_to_clear(root: Path = APP_DIR, log_dir: Path | None = None) -> lis
 def _is_managed_log_file(path: Path, default_logs: Path) -> bool:
     if path.is_symlink() or not path.is_file():
         return False
-    if path == default_logs / "app.log":
+    if path.parent == default_logs and path.name in APP_LOG_NAMES:
         return True
     try:
         if path.suffix == ".md":
@@ -614,9 +659,9 @@ def _is_managed_log_file(path: Path, default_logs: Path) -> bool:
 
 def clear_logs(root: Path = APP_DIR, log_dir: Path | None = None) -> None:
     _safe_log_dir(root, log_dir or root / "logs")
-    for path in log_files_to_clear(root, log_dir):
-        path.unlink(missing_ok=True)
-    shutil.rmtree(root / "exports" / "subtitles", ignore_errors=True)
+    with APP_LOG_LOCK:
+        for path in log_files_to_clear(root, log_dir):
+            path.unlink(missing_ok=True)
     ensure_app_dirs(root)
 
 
@@ -624,6 +669,7 @@ def clear_cache(root: Path = APP_DIR, cache_path: Path | None = None) -> None:
     shutil.rmtree(root / "cache" / "audio", ignore_errors=True)
     shutil.rmtree(root / "cache" / "temp_audio", ignore_errors=True)
     (root / "cache" / "translation_cache.db").unlink(missing_ok=True)
+    (root / "cache" / "translation_cache.db.corrupt").unlink(missing_ok=True)
     if cache_path:
         cache_path.unlink(missing_ok=True)
     ensure_app_dirs(root)

@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import logging
 import os
@@ -16,6 +17,12 @@ from .runtime import runtime_dir, whisper_exe
 
 
 DLL_DIRECTORIES = []
+
+# A segment past both limits is treated as text invented from music or noise.
+NO_SPEECH_LIMIT = 0.6
+LOGPROB_LIMIT = -1.0
+# Detected languages below this probability give way to the caller's last confident one.
+LANGUAGE_CONFIDENCE = 0.5
 
 
 @dataclass(frozen=True)
@@ -46,7 +53,18 @@ def whisper_model_class():
     return WhisperModel
 
 
+def resident_model_available() -> bool:
+    """Whether faster-whisper is installed, without importing it."""
+    try:
+        return importlib.util.find_spec("faster_whisper") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 class AudioTranscriber:
+    fallback_reason = ""
+    active_device = ""
+
     def __init__(self, repo_root: Path, model_name: str, model_dir: Path, device: str = "cuda", compute_type: str = "auto", config: dict | None = None, cancel_event: threading.Event | None = None):
         runtime_root = runtime_dir(config)
         if runtime_root.exists() and any(runtime_root.iterdir()) and not verify_install_manifest(runtime_root, verify_hashes=True):
@@ -61,14 +79,25 @@ class AudioTranscriber:
         self.model = None
         self._inference_lock = threading.Lock()
         self.cancel_event = cancel_event
-        try:
-            model = whisper_model_class()(self._model_path(), device=device, compute_type=compute_type, download_root=str(model_dir))
-            self._warm_up(model)
+        logger = logging.getLogger(__name__)
+        for attempt in ("cuda", "cpu") if device == "auto" else (device,):
+            # CPU has no 16-bit float types, so an automatic switch picks its own.
+            cpu_switch = device == "auto" and attempt == "cpu" and "float16" in compute_type
+            try:
+                model = whisper_model_class()(self._model_path(), device=attempt, compute_type="auto" if cpu_switch else compute_type, download_root=str(model_dir))
+                self._warm_up(model)
+            except Exception as exc:
+                error = exc
+                logger.warning("Resident Whisper model unavailable on %s: %s", attempt, exc)
+                continue
             self.model = model
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Resident Whisper model unavailable, using %s: %s", self.exe_path.name, exc)
-            if not self.exe_path.exists():
-                raise RuntimeError(f"找不到 runtime：{self.exe_path}") from exc
+            self.active_device = attempt
+            return
+        self.fallback_reason = (str(error).strip().splitlines() or [type(error).__name__])[0][:200]
+        self.active_device = "" if device == "auto" else device
+        if not self.exe_path.exists():
+            raise RuntimeError(f"找不到 runtime：{self.exe_path}（{self.fallback_reason}）") from error
+        logger.warning("Using %s for transcription", self.exe_path.name)
 
     @staticmethod
     def _warm_up(model) -> None:
@@ -91,28 +120,39 @@ class AudioTranscriber:
             if self.model is None:
                 return self._transcribe_with_exe(audio, language, self.cancel_event)
             model_audio = str(audio) if isinstance(audio, Path) else self._model_audio(audio)
-            segments, info = self.model.transcribe(
-                model_audio,
-                language=language or None,
-                vad_filter=True,
-                beam_size=1,
-                condition_on_previous_text=False,
-                without_timestamps=True,
-            )
+            options = {"vad_filter": True, "beam_size": 1, "condition_on_previous_text": False, "without_timestamps": True}
+            segments, info = self.model.transcribe(model_audio, language=language or None, **options)
+            detected = getattr(info, "language", None)
+            probability = getattr(info, "language_probability", None)
+            # Each caller thread keeps its own language; requests with a fixed language leave it alone.
+            languages = vars(self).setdefault("_languages", {})
+            caller = threading.get_ident()
+            if not language:
+                earlier = languages.get(caller)
+                if earlier and earlier != detected and probability is not None and probability < LANGUAGE_CONFIDENCE:
+                    # Segments are lazy, so the discarded detection is never decoded.
+                    segments, info = self.model.transcribe(model_audio, language=earlier, **options)
+                    detected = earlier
             texts = []
             model_scores = []
             for segment in segments:
-                texts.append(segment.text.strip())
                 avg_logprob = getattr(segment, "avg_logprob", None)
+                no_speech = getattr(segment, "no_speech_prob", None)
+                if avg_logprob is not None and no_speech is not None and no_speech > NO_SPEECH_LIMIT and avg_logprob < LOGPROB_LIMIT:
+                    continue
+                texts.append(segment.text.strip())
                 if avg_logprob is not None:
                     try:
                         model_scores.append(float(avg_logprob))
                     except Exception:
                         pass
+            text = " ".join(text for text in texts if text).strip()
+            if not language and text and detected and probability is not None and probability >= LANGUAGE_CONFIDENCE:
+                languages[caller] = detected
             return TranscriptionResult(
-                " ".join(text for text in texts if text).strip(),
-                getattr(info, "language", None) or language,
-                getattr(info, "language_probability", None),
+                text,
+                detected or language,
+                probability,
                 sum(model_scores) / len(model_scores) if model_scores else None,
             )
 
@@ -121,6 +161,12 @@ class AudioTranscriber:
         import numpy as np
 
         samples = np.frombuffer(audio.pcm, dtype="<i2").astype(np.float32)
+        if audio.sample_rate > 16000 and samples.size:
+            # Windowed-sinc low-pass at 7.2 kHz keeps higher tones from folding into speech.
+            half = 16 * -(-audio.sample_rate // 16000)
+            cutoff = 7200 / audio.sample_rate
+            kernel = np.sinc(2 * cutoff * np.arange(-half, half + 1)) * np.hamming(2 * half + 1)
+            samples = np.convolve(np.pad(samples, half, mode="edge"), (kernel / kernel.sum()).astype(np.float32), mode="valid")
         if audio.sample_rate != 16000 and samples.size:
             output_size = max(1, (samples.size - 1) * 16000 // audio.sample_rate + 1)
             positions = np.arange(output_size, dtype=np.float64) * audio.sample_rate / 16000
@@ -145,8 +191,6 @@ class AudioTranscriber:
                 self.model_name,
                 "--model_dir",
                 str(self.model_dir),
-                "--device",
-                self.device,
                 "--compute_type",
                 self.compute_type,
                 "--output_dir",
@@ -155,6 +199,9 @@ class AudioTranscriber:
                 "json",
                 "--beep_off",
             ]
+            # Without --device the EXE picks CUDA or CPU itself.
+            if self.device != "auto":
+                command.extend(["--device", self.device])
             if language:
                 command.extend(["--language", language])
             if cancel_event is None:

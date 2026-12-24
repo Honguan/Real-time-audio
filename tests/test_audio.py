@@ -833,6 +833,116 @@ class AudioTests(unittest.TestCase):
         self.assertNotIn(4000, second_samples)
         self.assertIn(8000, second_samples)
 
+    @staticmethod
+    def _frame(sample):
+        return AudioSegment(sample.to_bytes(2, "little", signed=True) * 800, 16000)
+
+    def test_max_length_cuts_at_quietest_frame_without_loss_or_overlap(self):
+        segmenter = UtteranceSegmenter(SegmentationPolicy(0.05, 0.05, 0.30, 0.10, 1.0), 0.01)
+        frames = [self._frame(1000 if index == 14 else 12000 + index) for index in range(30)]
+
+        utterances = [utterance for frame in frames if (utterance := segmenter.push(frame))]
+        utterances.append(segmenter.flush())
+
+        self.assertEqual(utterances[0].pcm, b"".join(frame.pcm for frame in frames[:15]))
+        self.assertEqual(b"".join(utterance.pcm for utterance in utterances), b"".join(frame.pcm for frame in frames))
+        self.assertNotIn("overlap_seconds", utterances[1].timing)
+
+    def test_steady_noise_above_threshold_ends_the_utterance(self):
+        segmenter = UtteranceSegmenter(segmentation_policy("balanced"), 0.01)
+        noise = [self._frame(1000) for _ in range(200)]
+
+        late = [index for index, frame in enumerate(noise) if segmenter.push(frame) and index > 120]
+
+        self.assertEqual(late, [])
+        self.assertIsNone(segmenter.flush())
+        self.assertIsNone(segmenter.push(self._frame(12000)))
+        self.assertIsNotNone(segmenter.flush())
+
+    def test_continuous_speech_is_not_learned_as_noise(self):
+        for samples in ((12000,), (4000, 900, 2500)):
+            with self.subTest(samples=samples):
+                segmenter = UtteranceSegmenter(segmentation_policy("balanced"), 0.01)
+                emitted = [index for index in range(400) if segmenter.push(self._frame(samples[index % len(samples)]))]
+                self.assertGreater(emitted[-1], 350)
+
+    def test_downsampling_removes_tones_above_the_model_band(self):
+        import numpy as np
+
+        def resampled(hertz, rate=48000):
+            tone = 10000 * np.sin(2 * np.pi * hertz * np.arange(rate) / rate)
+            return AudioTranscriber._model_audio(AudioSegment(tone.astype("<i2").tobytes(), rate))
+
+        self.assertEqual(len(resampled(1000)), 16000)
+        self.assertLess(float(np.abs(resampled(12000)[200:-200]).max()), 0.01)
+        self.assertAlmostEqual(float(np.abs(resampled(1000)[200:-200]).max()), 10000 / 32768, delta=0.01)
+        self.assertLess(float(np.abs(resampled(12000, 44100)[200:-200]).max()), 0.01)
+
+    def test_hallucinated_segments_are_dropped_and_weak_language_uses_callers_earlier_one(self):
+        from types import SimpleNamespace
+
+        detections = []
+        requested = []
+
+        def transcribe(_audio, language, **_kwargs):
+            requested.append(language)
+            detected, probability = (language, 1.0) if language else detections.pop(0)
+            segments = [
+                SimpleNamespace(text=detected, avg_logprob=-0.2, no_speech_prob=0.9),
+                SimpleNamespace(text="thanks for watching", avg_logprob=-1.5, no_speech_prob=0.9),
+            ]
+            return segments, SimpleNamespace(language=detected, language_probability=probability)
+
+        transcriber = AudioTranscriber.__new__(AudioTranscriber)
+        transcriber._inference_lock = threading.Lock()
+        transcriber.cancel_event = None
+        transcriber.model = SimpleNamespace(transcribe=transcribe)
+        detections.extend([("ja", 0.9), ("cy", 0.2), ("ko", 0.2)])
+
+        self.assertEqual(transcriber.transcribe(Path("clip.wav"), "auto").text, "ja")
+        transcriber.transcribe(Path("clip.wav"), "zh")
+        weak = transcriber.transcribe(Path("clip.wav"), "auto")
+        self.assertEqual((weak.text, weak.language), ("ja", "ja"))
+        other = []
+        thread = threading.Thread(target=lambda: other.append(transcriber.transcribe(Path("clip.wav"), "auto")))
+        thread.start()
+        thread.join(2)
+        self.assertEqual(other[0].language, "ko")
+        self.assertEqual(requested, [None, "zh", None, "ja", None])
+
+    def test_auto_device_tries_cuda_then_cpu_and_explicit_cuda_does_not(self):
+        import realtime_audio_translator.asr as asr_module
+
+        def build(_path, device, compute_type, **_kwargs):
+            if device == "cuda":
+                raise RuntimeError("no CUDA device")
+            model = Mock()
+            model.transcribe.return_value = ([], None)
+            return model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            whisper = Mock(side_effect=build)
+            with patch.object(asr_module, "whisper_model_class", return_value=whisper), patch.object(asr_module, "runtime_dir", return_value=root / "absent"), patch.object(asr_module, "whisper_exe", return_value=root / "fw.exe"):
+                transcriber = AudioTranscriber(root, "small", root / "models", device="auto", compute_type="float16")
+                self.assertEqual((transcriber.active_device, transcriber.fallback_reason), ("cpu", ""))
+                self.assertEqual(whisper.call_args.kwargs["compute_type"], "auto")
+                with self.assertRaisesRegex(RuntimeError, "找不到 runtime.*no CUDA device"):
+                    AudioTranscriber(root, "small", root / "models", device="cuda")
+                self.assertEqual(whisper.call_args.kwargs["device"], "cuda")
+                (root / "fw.exe").touch()
+                fallback = AudioTranscriber(root, "small", root / "models", device="cuda")
+
+        self.assertEqual((fallback.active_device, fallback.fallback_reason), ("cuda", "no CUDA device"))
+
+    def test_resident_model_available_does_not_import(self):
+        from realtime_audio_translator.asr import resident_model_available
+
+        with patch.dict(sys.modules, {"faster_whisper": None}):
+            self.assertFalse(resident_model_available())
+        with patch("importlib.util.find_spec", return_value=object()):
+            self.assertTrue(resident_model_available())
+
     def test_whisper_auto_language_omits_language_flag(self):
         import realtime_audio_translator.asr as asr_module
 

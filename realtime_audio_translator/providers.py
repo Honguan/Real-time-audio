@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -14,7 +15,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .ai_memory import cache_translation, cached_translation, clear_translations
-from .offline_translation import OfflineTranslationRegistry, translate_offline
+from .chinese import to_traditional
+from .offline_translation import OfflineTranslationRegistry, language_code, translate_offline
 from .tts import speak_windows_sapi
 
 
@@ -32,7 +34,24 @@ HTTP_BACKOFF_SECONDS = 0.25
 HTTP_BACKOFF_JITTER_SECONDS = 0.10
 HTTP_MAX_BACKOFF_SECONDS = 1.0
 TRANSLATION_MEMORY_CACHE_SIZE = 256
-TRANSLATION_REQUEST_VERSION = 2
+TRANSLATION_REQUEST_VERSION = 3
+# Utterances up to this many words or CJK characters are cached per conversation context.
+CONTEXT_CACHE_UNITS = 6
+_CJK = r"\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff"
+_UTTERANCE_UNIT = re.compile(rf"[{_CJK}]|(?:(?![{_CJK}])[\w'])+")
+_WORD_CHARACTER = r"[A-Za-z0-9\u00c0-\u024f]"
+_LANGUAGE_NAMES = {"auto": "the detected language", "zh": "Chinese", "en": "English", "ja": "Japanese", "ko": "Korean"}
+_TAIWAN_TERMS = {
+    "軟件": "軟體", "硬件": "硬體", "網絡": "網路", "互聯網": "網際網路", "硬盤": "硬碟", "U盤": "隨身碟",
+    "打印機": "印表機", "屏幕": "螢幕", "分辨率": "解析度", "人工智能": "人工智慧", "攝像頭": "攝影機",
+}
+
+
+def _taiwan_chinese(text: str) -> str:
+    text = to_traditional(text)
+    for term, replacement in _TAIWAN_TERMS.items():
+        text = text.replace(term, replacement)
+    return text
 
 
 class ProviderRequestError(RuntimeError):
@@ -127,11 +146,13 @@ def build_openai_translation_request(text: str, target_language: str, source_lan
     glossary_text = ""
     if glossary:
         glossary_text = "Use these glossary translations first:\n" + "\n".join(f"{source} -> {target}" for source, target in glossary.items()) + "\n\n"
-    prompt = f"{context_text}{style_text}{glossary_text}Translate from {source_language} to {target_language}. Return only the translation:\n{text}"
+    source_name = _LANGUAGE_NAMES.get(source_language, source_language)
+    target_name = "Traditional Chinese (Taiwan)" if target_language in ("zh", "zh-TW") else _LANGUAGE_NAMES.get(target_language, target_language)
+    prompt = f"{context_text}{style_text}{glossary_text}Translate from {source_name} to {target_name}. Return only the translation:\n{text}"
     return {
         "url": OPENAI_RESPONSES_URL,
         "headers": {"Authorization": "Bearer ${OPENAI_API_KEY}", "Content-Type": "application/json"},
-        "json": {"model": model, "input": prompt},
+        "json": {"model": model, "input": prompt, "store": False},
     }
 
 
@@ -210,6 +231,10 @@ class Translator:
             return TranslationResult("")
         provider = self.config.get("provider", "google")
         glossary = self._glossary()
+        exact = glossary.get(text.strip())
+        if isinstance(exact, str) and exact.strip():
+            self._remember_context(text, exact)
+            return TranslationResult(exact)
         request_fingerprint = self._request_fingerprint(text, source_language, target_language, glossary)
         memory_cached = self._memory_cached(request_fingerprint)
         if memory_cached is not None and not self._unverified_local_passthrough(provider, text, memory_cached):
@@ -268,7 +293,7 @@ class Translator:
             "source_text": text.strip(),
             "style": self.config.get("translation_style", "plain"),
             "glossary": glossary if glossary is not None else self._glossary(),
-            "context": self.context if provider == "openai" else [],
+            "context": self.context if provider == "openai" and len(_UTTERANCE_UNIT.findall(text)) <= CONTEXT_CACHE_UNITS else [],
         }
         document = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(document.encode("utf-8")).hexdigest()
@@ -314,14 +339,15 @@ class Translator:
 
     def _apply_glossary(self, text: str, glossary: dict | None = None) -> str:
         glossary = self._glossary() if glossary is None else glossary
-        if not glossary:
+        terms = {str(source): str(target) for source, target in glossary.items() if str(source)}
+        if not terms:
             return text
-        for source, target in sorted(glossary.items(), key=lambda item: len(str(item[0])), reverse=True):
-            source = str(source)
-            if not source:
-                continue
-            text = text.replace(source, str(target))
-        return text
+        patterns = []
+        for source in sorted(terms, key=len, reverse=True):
+            start = f"(?<!{_WORD_CHARACTER})" if re.match(_WORD_CHARACTER, source[0]) else ""
+            end = f"(?!{_WORD_CHARACTER})" if re.match(_WORD_CHARACTER, source[-1]) else ""
+            patterns.append(start + re.escape(source) + end)
+        return re.sub("|".join(patterns), lambda match: terms[match[0]], text)
 
     def _glossary(self) -> dict:
         path = self.config.get("glossary_path", "").strip()
@@ -339,14 +365,15 @@ class Translator:
         if not url:
             translated = translate_offline(self.config, text, source_language, target_language, self._offline_registry()) or self._argos_translate(text, source_language, target_language)
             if translated:
-                return translated
+                return _taiwan_chinese(translated) if language_code(target_language) == "zh" else translated
             raise RuntimeError(f"找不到 {source_language}→{target_language} 的本機翻譯模型；請下載離線翻譯模型或設定本機翻譯 URL")
         response = self.http.post(
             url,
             json={"q": text, "source": source_language, "target": target_language, "format": "text"},
         )
         response.raise_for_status()
-        return html.unescape(response.json().get("translatedText", ""))
+        translated = html.unescape(response.json().get("translatedText", ""))
+        return _taiwan_chinese(translated) if language_code(target_language) == "zh" else translated
 
     def _argos_translate(self, text: str, source_language: str, target_language: str) -> str:
         if source_language == "auto":
@@ -386,7 +413,7 @@ class Translator:
     def _google_translate(self, text: str, source_language: str, target_language: str) -> str:
         project_id = self.config.get("google_project_id", "")
         token = google_access_token(self.config.get("google_service_account_json", ""), self.http)
-        request = build_google_translate_request(text, target_language, source_language, project_id)
+        request = build_google_translate_request(text, "zh-TW" if target_language == "zh" else target_language, source_language, project_id)
         response = self.http.post(
             request["url"],
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
@@ -402,7 +429,7 @@ class TextToSpeech:
     config: dict
     http: HttpClient = field(default_factory=HttpClient)
 
-    def speak_local(self, text: str, device_name: str, cancel_event=None) -> dict[str, float]:
+    def speak_local(self, text: str, device_name: str, cancel_event=None, *, target_language: str = "") -> dict[str, float]:
         args = (
             text,
             device_name,
@@ -410,17 +437,24 @@ class TextToSpeech:
             int(self.config.get("tts_volume", 100)),
             self.config.get("tts_voice_name", ""),
         )
-        return speak_windows_sapi(*args) if cancel_event is None else speak_windows_sapi(*args, cancel_event)
+        if cancel_event is not None:
+            args += (cancel_event,)
+        options = {"target_language": target_language} if target_language else {}
+        return speak_windows_sapi(*args, **options)
 
     def synthesize_google_linear16(self, text: str, language_code: str) -> bytes:
         token = google_access_token(self.config.get("google_service_account_json", ""), self.http)
         payload = {
             "input": {"text": text},
-            "voice": {"languageCode": language_code},
+            "voice": {"languageCode": "cmn-TW" if language_code == "zh" else language_code},
             "audioConfig": {"audioEncoding": "LINEAR16", "sampleRateHertz": 24000},
         }
-        if self.config.get("google_tts_voice", "").strip():
-            payload["voice"]["name"] = self.config["google_tts_voice"].strip()
+        voice = self.config.get("google_tts_voice", "").strip()
+        parts = voice.split("-")
+        target = language_code.split("-")[0].lower()
+        if len(parts) > 1 and parts[0].lower() in (("cmn", "zh") if target in ("cmn", "zh") else (target,)):
+            # The language code follows the configured voice's locale.
+            payload["voice"] = {"languageCode": "-".join(parts[:2]), "name": voice}
         response = self.http.post(
             GOOGLE_TTS_URL,
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},

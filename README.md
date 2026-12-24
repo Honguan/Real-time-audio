@@ -7,10 +7,12 @@ Windows x64 即時雙向語音翻譯工具。可擷取喇叭與麥克風聲音�
 ## 最快使用
 
 1. 到 GitHub Releases 下載 `RealtimeAudioTranslator-<tag>-setup.exe`；若版本有 Authenticode 簽章，先確認 Publisher。未簽章的個人用途版本仍可安裝。
-2. 安裝程式會偵測 NVIDIA GPU／VRAM；CPU 模式只下載 runtime 核心，CUDA 模式才下載 CUDA DLL。Runtime 直接來自 Faster-Whisper-XXL 上游並驗證 SHA-256。
+2. 安裝程式會偵測 NVIDIA GPU／VRAM；偵測到 NVIDIA 顯示卡才會預選 runtime，只用 CPU 時不需要下載。Runtime 直接來自 Faster-Whisper-XXL 上游並驗證 SHA-256。
 3. 若未偵測到 VB-CABLE，安裝程式只提供官方下載指引，不會靜默安裝第三方驅動程式。
 
-需要免安裝版時，仍可下載 `RealtimeAudioTranslator-<tag>-win-x64.zip`，解壓後執行 `RealtimeAudioTranslator.exe`，再按「下載上游 runtime」並使用「匯入已解壓 runtime」。
+需要免安裝版時，仍可下載 `RealtimeAudioTranslator-<tag>-win-x64.zip`，解壓後執行 `RealtimeAudioTranslator.exe`。語音辨識已內建於程式，只用 CPU 時不需要 runtime，可直接跳到「第一次設定」。
+
+有 NVIDIA 顯示卡時建議安裝 runtime：GPU 加速需要其中的 CUDA 元件，「ASR 裝置」設為 `auto` 時也要有它才會使用 GPU。請在進階模式按「下載上游 runtime」，再使用「匯入已解壓 runtime」。
 
 把上游檔案解壓到同一個暫存資料夾，再於程式內按「匯入已解壓 runtime」並選擇該資料夾；程式會驗證內容後安全安裝到：
 
@@ -25,7 +27,7 @@ Windows x64 即時雙向語音翻譯工具。可擷取喇叭與麥克風聲音�
 
 - 建議：`RealtimeAudioTranslator-<tag>-setup.exe`
 - 免安裝版：`RealtimeAudioTranslator-<tag>-win-x64.zip`
-- Runtime：從 Faster-Whisper-XXL 上游 Releases 下載，不隨本專案 Release 再散布
+- Runtime（選用，供 NVIDIA 顯示卡加速）：從 Faster-Whisper-XXL 上游 Releases 下載，不隨本專案 Release 再散布
 - 授權與供應鏈清單：`LICENSE`、`THIRD_PARTY_NOTICES.md`、`SBOM.cdx.json`
 - 校驗用：`SHA256SUMS.txt`
 
@@ -77,8 +79,8 @@ Whisper 模型可放在 `models\whisper-small`；完整資料夾需直接包含 
 - 「播放對方翻譯」：開啟後才會把對方語音翻譯播放到「對方翻譯播放輸出」；留空則使用系統預設喇叭。
 - 「儲存對話紀錄」：對話紀錄預設關閉，任何場景都不會自動開啟；每次程式執行開啟前會詢問同意，並顯示儲存內容、位置與期限，允許後才存在本機。寫入在有界背景佇列執行，不阻塞字幕處理。
 - 「紀錄內容」/「紀錄保留天數」/「紀錄容量上限 MB」：可選原文與譯文、僅原文、僅譯文或不含對話文字；預設保留 7 天、上限 100 MB，背景寫入後會自動輪替與清理。
-- 「開啟紀錄」：開啟紀錄資料夾 `%USERPROFILE%\.realtime-audio\logs\conversations`；應用程式事件另存於 `logs\app.log`。
-- 「清除快取」/「清除紀錄」/「清除本機資料」：清除本機翻譯快取、暫存音訊與對話紀錄。
+- 「開啟紀錄」：開啟紀錄資料夾 `%USERPROFILE%\.realtime-audio\logs`，應用程式事件與錯誤存於 `logs\app.log`；對話紀錄預設存於 `logs\conversations`。
+- 「清除快取」/「清除紀錄」/「清除本機資料」：清除本機翻譯快取、暫存音訊、對話紀錄與 `app.log`；已匯出的字幕會保留。
 - 「匯出字幕」：選擇任一 JSONL 對話紀錄，在背景匯出 SRT 與 TXT，完成後可按「開啟匯出資料夾」。兩種格式使用相同資料與排序；新版依實際音訊起訖定時，舊紀錄沿用每段 3 秒。每次結果放在 `%USERPROFILE%\.realtime-audio\exports\subtitles` 的獨立子資料夾，不覆寫先前匯出；損毀紀錄會回報行號，僅含統計而沒有文字的紀錄不會產生空字幕。
 - 「開啟程式資料夾」：開啟 `%USERPROFILE%\.realtime-audio`；唯一設定檔在 `config\settings.json`，執行狀態另存於 `config\state.json`，術語表在 `config\glossary.json`，音訊裝置快照在 `config\audio_devices.json`。
 - 「新增術語」：加入固定術語翻譯，例如 `cooldown` → `冷卻`。
@@ -119,9 +121,9 @@ http://127.0.0.1:5000/translate
 
 - 沒有字幕：確認「顯示字幕」已開啟，並按「測試字幕」。
 - 聽不到對方聲音：確認喇叭來源選的是 Discord 或遊戲正在播放的裝置，再按「測試喇叭」。
-- 找不到 runtime：把 core `.7z` 與 DLL `.zip` 解壓到同一暫存資料夾，再使用「匯入已解壓 runtime」完成驗證安裝。
+- 找不到 runtime：「ASR 裝置」選 `cuda` 時才需要。沒有 NVIDIA 顯示卡請按「改用 CPU」；要用 GPU 時，把 core `.7z` 與 DLL `.zip` 解壓到同一暫存資料夾，再使用「匯入已解壓 runtime」完成驗證安裝。
 - 找不到模型：在工具內下載模型，或解壓模型 zip 到 `%USERPROFILE%\.realtime-audio\models`。
-- 找不到離線翻譯模型：在進階模式按「下載離線翻譯模型」，或把翻譯模型 zip 解壓到 `%USERPROFILE%\.realtime-audio\models`。
+- 找不到離線翻譯模型：按「開始」後的提示視窗可直接下載；也可在進階模式按「下載離線翻譯模型」，或把翻譯模型 zip 解壓到 `%USERPROFILE%\.realtime-audio\models`。
 - 對方聽不到翻譯語音：確認「播放翻譯語音」與「輸出到虛擬麥克風」已開啟，且「TTS 輸出」選 `CABLE Input`。
 - Discord 沒有收到虛擬麥克風聲音：Discord 麥克風請選 `CABLE Output (VB-Audio Virtual Cable)`。
 - 字幕延遲太高：在進階模式把「效能模式」改成 `low_latency`，並先用較小模型測試。

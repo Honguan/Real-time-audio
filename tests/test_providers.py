@@ -9,12 +9,13 @@ import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import requests
 import numpy as np
 from realtime_audio_translator.archive_install import verify_install_manifest, write_install_manifest
 from realtime_audio_translator.audio import device_identity
+from realtime_audio_translator.chinese import to_traditional
 from realtime_audio_translator.config import DEFAULT_CONFIG, _has_reparse_point, clear_cache, clear_logs, ensure_app_dirs, ensure_glossary_file, load_config, log_files_to_clear, save_audio_devices, save_config
 from realtime_audio_translator.ai_memory import add_glossary_term, cache_translation, cached_translation
 from realtime_audio_translator.offline_translation import OfflineTranslationRegistry, download_translation_models, install_translation_models, normalize_translation_text, translation_model_available, translation_model_pairs, translation_models_dir
@@ -991,6 +992,85 @@ class ProvidersTests(unittest.TestCase):
             google_access_token("")
         with self.assertRaisesRegex(RuntimeError, "找不到 Google 服務帳戶 JSON"):
             google_access_token(str(Path("missing-google-service-account.json")))
+
+    def test_to_traditional_converts_and_survives_failure(self):
+        if sys.platform == "win32":
+            self.assertEqual(to_traditional("什么软件😀"), "什麼軟件😀")
+        with patch("realtime_audio_translator.chinese.ctypes.WinDLL", side_effect=OSError, create=True):
+            self.assertEqual(to_traditional("软件"), "软件")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows character mapping")
+    def test_local_output_uses_taiwan_chinese_only_for_chinese_targets(self):
+        translator = Translator(DEFAULT_CONFIG | {"provider": "local", "local_translate_url": ""})
+        with patch("realtime_audio_translator.providers.translate_offline", return_value="软件网络"):
+            self.assertEqual(translator._local_translate("x", "en", "zh"), "軟體網路")
+            self.assertEqual(translator._local_translate("x", "en", "ja"), "软件网络")
+        response = type("Response", (), {"raise_for_status": lambda self: None, "json": lambda self: {"translatedText": "软件"}})()
+        translator.config["local_translate_url"] = "http://localhost"
+        with patch.object(translator.http, "post", return_value=response):
+            self.assertEqual(translator._local_translate("x", "en", "zh"), "軟體")
+
+    def test_cloud_requests_ask_for_taiwan_chinese_without_storage(self):
+        request = build_openai_translation_request("hello", "zh", "en")["json"]
+        self.assertIn("Translate from English to Traditional Chinese (Taiwan).", request["input"])
+        self.assertIs(request["store"], False)
+        response = type("Response", (), {"raise_for_status": lambda self: None, "json": lambda self: {}})()
+        translator = Translator(DEFAULT_CONFIG.copy())
+        with patch("realtime_audio_translator.providers.google_access_token", return_value="t"), patch.object(translator.http, "post", return_value=response) as post:
+            translator._google_translate("hello", "en", "zh")
+        self.assertEqual(post.call_args.kwargs["json"]["targetLanguageCode"], "zh-TW")
+
+    def test_google_tts_voice_is_sent_only_for_its_language(self):
+        response = type("Response", (), {"raise_for_status": lambda self: None, "json": lambda self: {"audioContent": "cGNt"}})()
+        for configured, target, expected in (
+            ("en-US-Neural2-A", "zh", {"languageCode": "cmn-TW"}),
+            ("en-US-Neural2-A", "en", {"languageCode": "en-US", "name": "en-US-Neural2-A"}),
+            ("cmn-CN-Wavenet-A", "zh", {"languageCode": "cmn-CN", "name": "cmn-CN-Wavenet-A"}),
+            ("cmn-TW-Wavenet-A", "ja", {"languageCode": "ja"}),
+        ):
+            tts = TextToSpeech(DEFAULT_CONFIG | {"google_tts_voice": configured})
+            with self.subTest(configured=configured, target=target), patch("realtime_audio_translator.providers.google_access_token", return_value="t"), patch.object(tts.http, "post", return_value=response) as post:
+                tts.synthesize_google_linear16("hello", target)
+                self.assertEqual(post.call_args.kwargs["json"]["voice"], expected)
+
+    def test_local_tts_forwards_target_language(self):
+        with patch("realtime_audio_translator.providers.speak_windows_sapi") as speak:
+            TextToSpeech(DEFAULT_CONFIG.copy()).speak_local("hello", "device", target_language="en")
+        self.assertEqual(speak.call_args.kwargs, {"target_language": "en"})
+
+    def test_argos_rejects_incomplete_download_and_replaces_invalid_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = DEFAULT_CONFIG | {"models_path": str(Path(tmp) / "models")}
+            models_path = translation_models_dir(config)
+            models_path.mkdir(parents=True)
+            archive_path = Path(tmp) / "good.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("translate-en_zh/metadata.json", '{"from_code":"en","to_code":"zh"}')
+                archive.writestr("translate-en_zh/model/model.bin", b"model")
+                archive.writestr("translate-en_zh/sentencepiece.model", b"sentencepiece")
+            good = archive_path.read_bytes()
+            index = [{"from_code": a, "to_code": b, "links": [f"https://example.invalid/{a}_{b}.argosmodel"]} for a, b in (("en", "zh"), ("zh", "en"))]
+
+            def get(payload):
+                def fake(url, **kwargs):
+                    response = MagicMock()
+                    response.__enter__.return_value = response
+                    response.json.return_value = index
+                    response.iter_content.return_value = [payload]
+                    return response
+                return fake
+
+            with patch("requests.get", side_effect=get(b"<html>error</html>")), self.assertRaisesRegex(RuntimeError, "ZIP"):
+                download_translation_models(config, "en", "zh")
+            self.assertEqual(list(models_path.glob("*.argosmodel")) + list(models_path.glob("*.tmp")), [])
+
+            (models_path / "en_zh.argosmodel").write_bytes(b"<html>error</html>")
+            (models_path / "ja_en.argosmodel").write_bytes(good)
+            with self.assertLogs("realtime_audio_translator.offline_translation", "WARNING"):
+                self.assertEqual(install_translation_models(config), 1)
+            with patch("requests.get", side_effect=get(good)):
+                download_translation_models(config, "en", "zh")
+            self.assertEqual((models_path / "en_zh.argosmodel").read_bytes(), good)
 
 
 if __name__ == "__main__":

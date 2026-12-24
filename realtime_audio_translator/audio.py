@@ -152,6 +152,20 @@ def segmentation_policy(mode: str, max_utterance_seconds=None) -> SegmentationPo
     return SegmentationPolicy(policy.frame_seconds, policy.pre_roll_seconds, policy.hangover_seconds, policy.overlap_seconds, maximum)
 
 
+# A forced cut looks for its quietest frame this far back; usable below this share of the median level.
+CUT_SEARCH_SECONDS = 0.6
+CUT_QUIET_RATIO = 0.5
+# Sound that stays within STATIONARY_RATIO for a whole window, under CEILING (full scale = 1), is background noise.
+NOISE_WINDOW_SECONDS = 3.0
+NOISE_STATIONARY_RATIO = 2.0
+NOISE_CEILING = 0.1
+NOISE_THRESHOLD_MULTIPLE = 2.5
+
+
+def _frame_level(frame: AudioSegment) -> float:
+    return _pcm_rms(frame.pcm, 2) / 32768 if frame.pcm else 0.0
+
+
 class UtteranceSegmenter:
     def __init__(self, policy: SegmentationPolicy, threshold: float):
         self.policy = policy
@@ -163,10 +177,36 @@ class UtteranceSegmenter:
         self._frames: list[AudioSegment] = []
         self._silence_frames = 0
         self._leading_overlap_frames = 0
+        self._recent_levels: deque[float] = deque(maxlen=max(1, round(NOISE_WINDOW_SECONDS / policy.frame_seconds)))
+        self._noise_floor = 0.0
+        self._speech_level = 0.0
+
+    def _is_speech(self, level: float) -> bool:
+        recent = self._recent_levels
+        recent.append(level)
+        quietest, loudest = min(recent), max(recent)
+        if len(recent) == recent.maxlen and loudest <= min(NOISE_CEILING, NOISE_STATIONARY_RATIO * quietest):
+            self._noise_floor = quietest
+        else:
+            self._noise_floor = min(self._noise_floor, level)
+        threshold = min(1.0, max(0.0, float(self.threshold)))
+        self._speech_level = max(threshold, NOISE_THRESHOLD_MULTIPLE * self._noise_floor) if threshold else 0.0
+        return level >= self._speech_level
+
+    def _quiet_cut(self) -> int:
+        """Return how many frames precede the quietest recent point, or 0 when none is usable."""
+        count = len(self._frames)
+        start = max(count // 2, count - round(CUT_SEARCH_SECONDS / self.policy.frame_seconds), self._leading_overlap_frames)
+        if start >= count:
+            return 0
+        levels = [_frame_level(frame) for frame in self._frames]
+        index = min(range(count - 1, start - 1, -1), key=levels.__getitem__)
+        usable = levels[index] < max(self._speech_level, CUT_QUIET_RATIO * sorted(levels)[count // 2])
+        return index + 1 if usable else 0
 
     def push(self, frame: AudioSegment) -> AudioSegment | None:
         vad_started = time.perf_counter()
-        speech = audio_segment_active(frame, self.threshold)
+        speech = self._is_speech(_frame_level(frame))
         frame.timing["_vad_seconds"] = time.perf_counter() - vad_started
         if not self._frames:
             if not speech:
@@ -178,6 +218,16 @@ class UtteranceSegmenter:
             self._frames.append(frame)
         self._silence_frames = 0 if speech else self._silence_frames + 1
         if len(self._frames) >= self._max_frames:
+            if cut := self._quiet_cut():
+                utterance = self._utterance(self._frames[:cut])
+                self._frames = self._frames[cut:]
+                self._silence_frames = min(self._silence_frames, len(self._frames))
+                self._leading_overlap_frames = 0
+                if self._silence_frames == len(self._frames):
+                    self._pre_roll.extend(self._frames)
+                    self._frames = []
+                    self._silence_frames = 0
+                return utterance
             utterance = self._utterance()
             retained = self._frames[-self._overlap_frames:] if self._overlap_frames else []
             if retained and self._silence_frames < len(retained):
@@ -214,8 +264,8 @@ class UtteranceSegmenter:
         self._leading_overlap_frames = 0
         return utterance
 
-    def _utterance(self) -> AudioSegment:
-        utterance = self._join(self._frames)
+    def _utterance(self, frames: list[AudioSegment] | None = None) -> AudioSegment:
+        utterance = self._join(self._frames if frames is None else frames)
         if self._leading_overlap_frames:
             utterance.timing["overlap_seconds"] = self._leading_overlap_frames * self.policy.frame_seconds
         return utterance
