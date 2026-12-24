@@ -38,6 +38,13 @@ def run_smoke_test(config_root: Path | None = None, require_frozen: bool = True)
             importlib.import_module(name)
         result["checks"].append("imports")
 
+        if result["frozen"]:
+            from .asr import whisper_model_class
+            whisper_model_class()
+            from faster_whisper.vad import get_vad_model
+            get_vad_model()
+            result["checks"].append("speech")
+
         import sounddevice
         if not getattr(sounddevice, "_lib", None):
             raise RuntimeError("PortAudio library did not load")

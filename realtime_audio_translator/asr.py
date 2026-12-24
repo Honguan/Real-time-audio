@@ -1,8 +1,11 @@
 import json
+import logging
 import os
 import subprocess
+import sys
 import tempfile
 import threading
+import types
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,8 +27,23 @@ class TranscriptionResult:
 
 
 def add_runtime_dll_directory(runtime_root: Path) -> None:
+    """Make the runtime's CUDA libraries loadable; CTranslate2 looks them up through PATH."""
     if runtime_root.exists() and hasattr(os, "add_dll_directory"):
         DLL_DIRECTORIES.append(os.add_dll_directory(str(runtime_root)))
+        paths = os.environ.get("PATH", "").split(os.pathsep)
+        if str(runtime_root) not in paths:
+            os.environ["PATH"] = os.pathsep.join([str(runtime_root), *paths])
+
+
+def whisper_model_class():
+    """Return faster-whisper's WhisperModel; PyAV only decodes media files, so release builds omit it."""
+    try:
+        import av  # noqa: F401
+    except ImportError:
+        sys.modules["av"] = types.ModuleType("av")
+    from faster_whisper import WhisperModel
+
+    return WhisperModel
 
 
 class AudioTranscriber:
@@ -44,12 +62,21 @@ class AudioTranscriber:
         self._inference_lock = threading.Lock()
         self.cancel_event = cancel_event
         try:
-            from faster_whisper import WhisperModel
-
-            self.model = WhisperModel(self._model_path(), device=device, compute_type=compute_type, download_root=str(model_dir))
-        except Exception:
+            model = whisper_model_class()(self._model_path(), device=device, compute_type=compute_type, download_root=str(model_dir))
+            self._warm_up(model)
+            self.model = model
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Resident Whisper model unavailable, using %s: %s", self.exe_path.name, exc)
             if not self.exe_path.exists():
-                raise RuntimeError(f"找不到 runtime：{self.exe_path}")
+                raise RuntimeError(f"找不到 runtime：{self.exe_path}") from exc
+
+    @staticmethod
+    def _warm_up(model) -> None:
+        """Run one silent second so missing CUDA libraries surface before the session starts."""
+        import numpy as np
+
+        segments, _info = model.transcribe(np.zeros(16000, dtype=np.float32), language="en", beam_size=1, vad_filter=False)
+        list(segments)
 
     def _model_path(self) -> str:
         local_model = model_path(self.model_name, self.model_dir, self.model_dir)

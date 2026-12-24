@@ -385,6 +385,11 @@ class ReleaseModelsTests(unittest.TestCase):
         self.assertIn('python -m pip install -e ".[build]"', build)
         self.assertNotIn("py -3.10", build)
         self.assertIn("PyInstaller build failed", build)
+        self.assertIn("faster-whisper", metadata)
+        self.assertIn("--collect-data faster_whisper", build)
+        self.assertIn("--exclude-module av ", build)
+        self.assertNotIn("--exclude-module faster_whisper", build)
+        self.assertNotIn("--exclude-module onnxruntime", build)
         self.assertFalse(Path("requirements.txt").exists())
 
     def test_release_workflow_does_not_redistribute_offline_models(self):

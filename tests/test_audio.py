@@ -19,7 +19,6 @@ from tests.helpers import write_model, write_wav
 class AudioTests(unittest.TestCase):
     def test_whisper_resolves_local_models_for_python_and_exe(self):
         from types import SimpleNamespace
-        from unittest.mock import Mock
         import realtime_audio_translator.asr as asr_module
 
         for location in ("configured", "_models", "models"):
@@ -28,6 +27,7 @@ class AudioTests(unittest.TestCase):
                 directory = root / location / "faster-whisper-small"
                 write_model(directory)
                 whisper = Mock()
+                whisper.return_value.transcribe.return_value = ([], None)
                 with patch.dict(sys.modules, {"faster_whisper": SimpleNamespace(WhisperModel=whisper)}), patch.object(asr_module, "runtime_dir", return_value=root / "absent"):
                     transcriber = AudioTranscriber(root, "small", root / "configured", device="cpu")
                 self.assertEqual(whisper.call_args.args[0], str(directory.resolve()))
@@ -44,7 +44,6 @@ class AudioTests(unittest.TestCase):
 
     def test_whisper_prefers_valid_configured_model_and_skips_partial_copy(self):
         from types import SimpleNamespace
-        from unittest.mock import Mock
         import realtime_audio_translator.asr as asr_module
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -58,13 +57,13 @@ class AudioTests(unittest.TestCase):
                     if partial:
                         (configured / "download.partial").write_bytes(b"unfinished")
                     whisper = Mock()
+                    whisper.return_value.transcribe.return_value = ([], None)
                     with patch.dict(sys.modules, {"faster_whisper": SimpleNamespace(WhisperModel=whisper)}), patch.object(asr_module, "runtime_dir", return_value=root / "absent"):
                         AudioTranscriber(root, "small", root / "configured", device="cpu")
                     self.assertEqual(whisper.call_args.args[0], str(expected.resolve()))
 
     def test_exe_does_not_silently_select_sibling_of_plain_model_directory(self):
         from types import SimpleNamespace
-        from unittest.mock import Mock
         import realtime_audio_translator.asr as asr_module
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -72,6 +71,7 @@ class AudioTests(unittest.TestCase):
             write_model(root / "configured" / "small")
             write_model(root / "configured" / "faster-whisper-small")
             whisper = Mock()
+            whisper.return_value.transcribe.return_value = ([], None)
             with patch.dict(sys.modules, {"faster_whisper": SimpleNamespace(WhisperModel=whisper)}), patch.object(asr_module, "runtime_dir", return_value=root / "absent"):
                 transcriber = AudioTranscriber(root, "small", root / "configured", device="cpu")
             self.assertEqual(whisper.call_args.args[0], str((root / "configured" / "small").resolve()))
@@ -79,6 +79,28 @@ class AudioTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "faster-whisper-"):
                     transcriber._transcribe_with_exe(root / "clip.wav")
                 run.assert_not_called()
+
+    def test_whisper_failing_first_inference_falls_back_to_exe(self):
+        import realtime_audio_translator.asr as asr_module
+
+        def failing_segments():
+            raise RuntimeError("Library cublas64_12.dll is not found")
+            yield
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / "fw.exe"
+            model = Mock()
+            model.transcribe.side_effect = lambda *_args, **_kwargs: (failing_segments(), None)
+            with patch.object(asr_module, "whisper_model_class", return_value=Mock(return_value=model)), patch.object(asr_module, "runtime_dir", return_value=root / "absent"), patch.object(asr_module, "whisper_exe", return_value=executable):
+                with self.assertRaisesRegex(RuntimeError, "找不到 runtime"):
+                    AudioTranscriber(root, "small", root / "models")
+                executable.touch()
+                with self.assertLogs(asr_module.__name__, "WARNING") as logs:
+                    transcriber = AudioTranscriber(root, "small", root / "models")
+
+        self.assertIsNone(transcriber.model)
+        self.assertIn("cublas64_12.dll", logs.output[0])
 
     def test_cancellable_whisper_exe_reaps_process_and_cleans_files(self):
         import realtime_audio_translator.asr as asr_module
@@ -978,9 +1000,12 @@ class AudioTests(unittest.TestCase):
             asr_module.os.add_dll_directory = lambda path: calls.append(path) or "handle"
             try:
                 asr_module.DLL_DIRECTORIES.clear()
-                add_runtime_dll_directory(runtime)
-                self.assertEqual(calls, [str(runtime)])
-                self.assertEqual(asr_module.DLL_DIRECTORIES, ["handle"])
+                with patch.dict(asr_module.os.environ, {"PATH": "existing"}):
+                    add_runtime_dll_directory(runtime)
+                    add_runtime_dll_directory(runtime)
+                    self.assertEqual(asr_module.os.environ["PATH"].split(asr_module.os.pathsep), [str(runtime), "existing"])
+                self.assertEqual(calls, [str(runtime)] * 2)
+                self.assertEqual(asr_module.DLL_DIRECTORIES, ["handle"] * 2)
             finally:
                 if original_add is None:
                     delattr(asr_module.os, "add_dll_directory")

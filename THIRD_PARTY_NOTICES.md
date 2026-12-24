@@ -12,6 +12,10 @@ bundled inside wheels (for example OpenBLAS, LAPACK, and the GCC runtime in
 NumPy). Those native files are tracked as part of their exact Python
 distribution in the SBOM.
 
+PyAV and hf-xet are locked because faster-whisper and huggingface-hub depend on
+them, but the application archive does not contain them or the FFmpeg, x264, and
+x265 libraries bundled inside the PyAV wheel.
+
 The CTranslate2 wheel does not contain its license file, so its upstream MIT
 notice is reproduced here:
 
