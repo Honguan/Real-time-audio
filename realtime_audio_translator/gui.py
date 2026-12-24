@@ -1332,9 +1332,16 @@ class TranslatorApp(tk.Tk):
         target = simpledialog.askstring(self._t("新增術語"), self._t("譯文"))
         if not target:
             return
-        path = ensure_glossary_file(Path(self.config.get("glossary_path") or APP_DIR / "glossary.json"))
-        add_glossary_term(path, source, target)
-        self.status.set(self._t("詞彙已加入"))
+        self._store_glossary_term(source, target, "詞彙已加入")
+
+    def _store_glossary_term(self, source: str, target: str, message: str) -> None:
+        path = Path(self.config.get("glossary_path") or APP_DIR / "glossary.json")
+        try:
+            add_glossary_term(ensure_glossary_file(path), source, target)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(self._t("術語表無法更新"), self._t("術語未加入，原有內容沒有變動。請修正術語表後再試：\n{path}\n{error}", path=path, error=exc))
+            return
+        self.status.set(self._t(message))
 
     def _fix_last_translation(self) -> None:
         self._save()
@@ -1349,9 +1356,7 @@ class TranslatorApp(tk.Tk):
         if not messagebox.askyesno(self._t("加入術語表？"), self._t("是否將這個修正加入術語表？")):
             self.status.set(self._t("翻譯修正未加入詞彙表"))
             return
-        path = ensure_glossary_file(Path(self.config.get("glossary_path") or APP_DIR / "glossary.json"))
-        add_glossary_term(path, source, target)
-        self.status.set(self._t("翻譯修正已加入詞彙表"))
+        self._store_glossary_term(source, target, "翻譯修正已加入詞彙表")
 
     def _import_runtime(self) -> None:
         source = filedialog.askdirectory(title=self._t("選擇已解壓的 Faster-Whisper-XXL 資料夾"))

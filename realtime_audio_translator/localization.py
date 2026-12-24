@@ -216,6 +216,8 @@ ENGLISH = {
     "正在取消 {count} 個背景工作": "Cancelling {count} background tasks",
     "目前沒有可取消的背景工作": "There are no background tasks to cancel",
     "詞彙已加入": "Glossary term added",
+    "術語表無法更新": "Glossary could not be updated",
+    "術語未加入，原有內容沒有變動。請修正術語表後再試：\n{path}\n{error}": "The term was not added and existing terms are unchanged. Fix the glossary and try again:\n{path}\n{error}",
     "沒有可修正的近期翻譯": "There is no recent translation to correct",
     "加入術語表？": "Add to glossary?",
     "是否將這個修正加入術語表？": "Add this correction to the glossary?",

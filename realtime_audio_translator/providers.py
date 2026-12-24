@@ -328,7 +328,7 @@ class Translator:
         if not path or not Path(path).exists():
             return {}
         try:
-            with Path(path).open("r", encoding="utf-8") as handle:
+            with Path(path).open("r", encoding="utf-8-sig") as handle:
                 glossary = json.load(handle)
         except Exception:
             return {}

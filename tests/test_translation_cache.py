@@ -389,6 +389,28 @@ class TranslationCacheTests(unittest.TestCase):
 
             self.assertEqual(json.loads(glossary.read_text(encoding="utf-8")), {"boss": "王", "cooldown": "冷卻"})
 
+    def test_add_glossary_term_keeps_unreadable_glossary_unchanged(self):
+        for content in (b'{"boss": "\xe7\x8e\x8b",}', '{"boss": "王"}'.encode("cp950"), b'["boss"]'):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as tmp:
+                glossary = Path(tmp) / "glossary.json"
+                glossary.write_bytes(content)
+
+                with self.assertRaises(ValueError):
+                    add_glossary_term(glossary, "cooldown", "冷卻")
+
+                self.assertEqual(glossary.read_bytes(), content)
+                self.assertEqual(list(Path(tmp).iterdir()), [glossary])
+
+    def test_glossary_saved_with_bom_keeps_its_terms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            glossary = Path(tmp) / "glossary.json"
+            glossary.write_text(json.dumps({"boss": "王"}), encoding="utf-8-sig")
+
+            self.assertEqual(Translator({"glossary_path": str(glossary)})._glossary(), {"boss": "王"})
+            add_glossary_term(glossary, "cooldown", "冷卻")
+
+            self.assertEqual(json.loads(glossary.read_text(encoding="utf-8")), {"boss": "王", "cooldown": "冷卻"})
+
     def test_translator_applies_glossary_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             glossary = Path(tmp) / "glossary.json"

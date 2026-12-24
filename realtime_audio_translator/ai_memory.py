@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -109,11 +110,13 @@ def add_glossary_term(glossary_path: Path, source: str, target: str) -> None:
     if not source or not target:
         return
     glossary_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        glossary = json.loads(glossary_path.read_text(encoding="utf-8")) if glossary_path.exists() else {}
-    except Exception:
-        glossary = {}
+    glossary = json.loads(glossary_path.read_text(encoding="utf-8-sig")) if glossary_path.exists() else {}
     if not isinstance(glossary, dict):
-        glossary = {}
+        raise ValueError("Glossary JSON must be an object")
     glossary[source] = target
-    glossary_path.write_text(json.dumps(glossary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary = glossary_path.with_name(f".{glossary_path.name}.tmp")
+    try:
+        temporary.write_text(json.dumps(glossary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, glossary_path)
+    finally:
+        temporary.unlink(missing_ok=True)
