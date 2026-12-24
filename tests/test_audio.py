@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 from realtime_audio_translator.archive_install import write_install_manifest
 from realtime_audio_translator.audio import AudioSegment, DeviceResolutionError, SegmentationPolicy, SegmentWorker, UtteranceSegmenter, _pcm_rms, _pyaudio_output_for_device, audio_segment_active, device_identity, find_device, format_device_label, segmentation_policy, virtual_mic_recaptures_tts
-from realtime_audio_translator.asr import AudioTranscriber, add_runtime_dll_directory, add_xxl_data
+from realtime_audio_translator.asr import AudioTranscriber, add_runtime_dll_directory
 from realtime_audio_translator.engine import RealtimeEngine, audio_devices_overlap, direction_label, drain_queue, overlay_text_from_config, safe_target_language
 from tests.helpers import write_model, write_wav
 
@@ -914,18 +914,20 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(max_active, 1)
         self.assertEqual(sorted((result.text, result.language) for result in results), sorted((language, language) for language in ("en", "ja") * 10))
 
-    def test_add_xxl_data_prefers_runtime_folder(self):
+    def test_transcriber_keeps_runtime_modules_off_sys_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo_data = root / "repo" / "_xxl_data"
-            runtime_data = root / "runtime" / "_xxl_data"
-            repo_data.mkdir(parents=True)
-            runtime_data.mkdir(parents=True)
+            (root / "repo" / "_xxl_data").mkdir(parents=True)
+            runtime = root / "runtime"
+            (runtime / "_xxl_data").mkdir(parents=True)
+            (runtime / "_xxl_data" / "_socket.pyd").write_bytes(b"other python version")
+            (runtime / "faster-whisper-xxl.exe").write_bytes(b"exe")
+            write_install_manifest(runtime)
             original_path = sys.path[:]
             try:
-                add_xxl_data(root / "repo", root / "runtime")
-                self.assertEqual(sys.path[0], str(root / "runtime" / "_xxl_data"))
-                self.assertIn(str(root / "repo" / "_xxl_data"), sys.path)
+                with patch("realtime_audio_translator.asr.add_runtime_dll_directory"), patch.dict(sys.modules, {"faster_whisper": None}):
+                    AudioTranscriber(root / "repo", "small", root / "models", config={"runtime_dir": str(runtime)})
+                self.assertEqual(sys.path, original_path)
             finally:
                 sys.path[:] = original_path
 

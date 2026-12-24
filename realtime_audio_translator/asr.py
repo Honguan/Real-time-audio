@@ -1,7 +1,6 @@
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -29,19 +28,12 @@ def add_runtime_dll_directory(runtime_root: Path) -> None:
         DLL_DIRECTORIES.append(os.add_dll_directory(str(runtime_root)))
 
 
-def add_xxl_data(repo_root: Path, runtime_root: Path | None = None) -> None:
-    for data_path in (repo_root / "_xxl_data", runtime_root / "_xxl_data" if runtime_root else None):
-        if data_path and data_path.exists() and str(data_path) not in sys.path:
-            sys.path.insert(0, str(data_path))
-
-
 class AudioTranscriber:
     def __init__(self, repo_root: Path, model_name: str, model_dir: Path, device: str = "cuda", compute_type: str = "auto", config: dict | None = None, cancel_event: threading.Event | None = None):
         runtime_root = runtime_dir(config)
         if runtime_root.exists() and any(runtime_root.iterdir()) and not verify_install_manifest(runtime_root, verify_hashes=True):
             raise RuntimeError(f"runtime 未通過完整性驗證：{runtime_root}")
         add_runtime_dll_directory(runtime_root)
-        add_xxl_data(repo_root, runtime_root)
         local_model = model_path(model_name, model_dir, repo_root / "_models") or model_path(model_name, repo_root / "models", model_dir)
         self.model_name = local_model.name.removeprefix("faster-whisper-") if local_model else model_name
         self.model_dir = local_model.parent if local_model else model_dir
