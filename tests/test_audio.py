@@ -5,8 +5,10 @@ import threading
 import time
 import unittest
 from collections import Counter
+from contextlib import nullcontext
+from itertools import islice
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from realtime_audio_translator.archive_install import write_install_manifest
 from realtime_audio_translator.audio import AudioSegment, DeviceResolutionError, SegmentationPolicy, SegmentWorker, UtteranceSegmenter, _pcm_rms, _pyaudio_output_for_device, audio_segment_active, device_identity, find_device, format_device_label, segmentation_policy, virtual_mic_recaptures_tts
 from realtime_audio_translator.asr import AudioTranscriber, add_runtime_dll_directory
@@ -263,19 +265,7 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(first.duration_seconds, 0.05)
         self.assertNotEqual(first.pcm, second.pcm)
 
-    def test_loopback_frame_stream_reports_input_overflow(self):
-        import realtime_audio_translator.audio as audio_module
-
-        class Stream:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                return None
-
-            def read(self, *_args, **_kwargs):
-                raise OSError(-9981, "Input overflowed")
-
+    def _loopback_pyaudio(self, stream):
         class Audio:
             def __enter__(self):
                 return self
@@ -296,13 +286,58 @@ class AudioTests(unittest.TestCase):
                 return {"index": 2, "defaultSampleRate": 48000.0, "maxInputChannels": 2}
 
             def open(self, **_kwargs):
-                return Stream()
+                return nullcontext(stream)
 
-        pyaudio = type("PyAudioModule", (), {"PyAudio": Audio, "paInt16": 8})()
         output = {"name": "Speakers", "hostapi": "Windows WASAPI", "output_channels": 2, "default_samplerate": 48000.0}
-        with patch.dict(sys.modules, {"pyaudiowpatch": pyaudio}):
-            with self.assertRaises(audio_module.CaptureOverflowError):
-                next(audio_module._loopback_frame_stream(output, threading.Event(), 0.05))
+        module = type("PyAudioModule", (), {"PyAudio": Audio, "paInt16": 8})()
+        return output, patch.dict(sys.modules, {"pyaudiowpatch": module})
+
+    def test_loopback_frame_stream_reports_input_overflow(self):
+        import realtime_audio_translator.audio as audio_module
+
+        for available in (2400, -9981):
+            with self.subTest(available=available):
+                stream = Mock()
+                stream.get_read_available.return_value = available
+                stream.read.side_effect = OSError(-9981, "Input overflowed")
+                output, modules = self._loopback_pyaudio(stream)
+                with modules, self.assertRaises(audio_module.CaptureOverflowError):
+                    next(audio_module._loopback_frame_stream(output, threading.Event(), 0.05))
+
+    def test_loopback_finishes_last_sentence_and_stops_while_nothing_plays(self):
+        import realtime_audio_translator.audio as audio_module
+
+        pending = [b"\x00\x20" * 4800] * 4
+
+        class Stream:
+            def get_read_available(self):
+                return 2400 if pending else 0
+
+            def read(self, *_args, **_kwargs):
+                return pending.pop()
+
+        output, modules = self._loopback_pyaudio(Stream())
+        cancel = threading.Event()
+        segmenter = UtteranceSegmenter(segmentation_policy("balanced"), 0.01)
+        with modules, patch.object(audio_module, "LOOPBACK_IDLE_SECONDS", 0):
+            frames = audio_module._loopback_frame_stream(output, cancel, 0.05)
+            utterance = next(result for frame in islice(frames, 20) if (result := segmenter.push(frame)))
+            self.assertGreaterEqual(utterance.duration_seconds, 0.2)
+            cancel.set()
+            self.assertIsNone(next(frames, None))
+
+    def test_loopback_capture_returns_silence_while_nothing_plays(self):
+        import realtime_audio_translator.audio as audio_module
+
+        stream = Mock()
+        stream.get_read_available.return_value = 0
+        output, modules = self._loopback_pyaudio(stream)
+        with modules:
+            segment = audio_module._capture_loopback_audio(output, 0.2)
+
+        self.assertAlmostEqual(segment.duration_seconds, 0.2)
+        self.assertFalse(audio_segment_active(segment, 0.001))
+        stream.read.assert_not_called()
 
     def test_capture_retry_preserves_pending_speech_without_crossing_gaps(self):
         import realtime_audio_translator.audio as audio_module

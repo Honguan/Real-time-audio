@@ -4,7 +4,9 @@ import threading
 import time
 import wave
 from collections import deque
+from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 
 
@@ -305,6 +307,11 @@ def audio_frame_stream(device_index: int, loopback: bool, cancel_event, frame_se
             })
 
 
+# WASAPI loopback delivers no data while nothing is playing.
+LOOPBACK_IDLE_SECONDS = 0.2
+LOOPBACK_POLL_SECONDS = 0.005
+
+
 def _loopback_frame_stream(output_device: dict, cancel_event, frame_seconds: float):
     import pyaudiowpatch as pyaudio
 
@@ -324,11 +331,19 @@ def _loopback_frame_stream(output_device: dict, cancel_event, frame_seconds: flo
             input_device_index=loopback["index"],
             frames_per_buffer=frame_count,
         ) as stream:
+            idle = False
             while not cancel_event.is_set():
                 started_at = time.time()
                 started_perf = time.perf_counter()
+                timeout = frame_seconds if idle else max(LOOPBACK_IDLE_SECONDS, 2 * frame_seconds)
+                # A negative count is a PortAudio error, which read() raises.
+                while idle := 0 <= stream.get_read_available() < frame_count:
+                    if time.perf_counter() - started_perf >= timeout:
+                        break
+                    if cancel_event.wait(LOOPBACK_POLL_SECONDS):
+                        return
                 try:
-                    data = stream.read(frame_count, exception_on_overflow=True)
+                    data = bytes(frame_count * channels * 2) if idle else stream.read(frame_count, exception_on_overflow=True)
                 except OSError as exc:
                     if -9981 in exc.args or "overflow" in str(exc).lower():
                         raise CaptureOverflowError("PortAudio input overflow") from exc
@@ -389,34 +404,13 @@ def _pyaudio_output_for_device(audio, output_device: dict) -> dict:
 
 
 def _capture_loopback_audio(output_device: dict, seconds: float, cancel_event=None) -> AudioSegment:
-    import pyaudiowpatch as pyaudio
-
-    with pyaudio.PyAudio() as audio:
-        output = _pyaudio_output_for_device(audio, output_device)
-        loopback = audio.get_wasapi_loopback_analogue_by_dict(output)
-        if loopback is None:
-            raise DeviceResolutionError(f"找不到輸出裝置「{output_device['name']}」的 WASAPI loopback")
-        samplerate = int(loopback["defaultSampleRate"])
-        channels = max(1, int(loopback["maxInputChannels"]))
-        frames = int(samplerate * seconds)
-        chunks = []
-        with audio.open(
-            format=pyaudio.paInt16,
-            channels=channels,
-            rate=samplerate,
-            input=True,
-            input_device_index=loopback["index"],
-            frames_per_buffer=min(1024, max(1, frames)),
-        ) as stream:
-            while frames > 0:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError
-                count = min(1024, frames)
-                chunks.append(stream.read(count, exception_on_overflow=True))
-                frames -= count
-    if cancel_event is not None and cancel_event.is_set():
+    frame_seconds = 0.05
+    cancel_event = cancel_event or threading.Event()
+    with closing(_loopback_frame_stream(output_device, cancel_event, frame_seconds)) as stream:
+        frames = list(islice(stream, max(1, round(seconds / frame_seconds))))
+    if cancel_event.is_set():
         raise InterruptedError
-    return _mono_segment(b"".join(chunks), samplerate, channels)
+    return AudioSegment(b"".join(frame.pcm for frame in frames), frames[0].sample_rate)
 
 
 MAX_PENDING_SEGMENTS = 3
